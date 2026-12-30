@@ -746,7 +746,8 @@ fn main() {
   1. **ownership/lifetime:** `Owned` (closure captures no borrows) or a single lifetime `s`
      (mutually exclusive);
   2. **capabilities:** `Send`, `Share`, `thread_affine`;
-  3. **cleanup:** `drop($...)` at the end, using `$`-prefixed effect bounds.
+  3. **cleanup:** `drop($...)` at the end, using `$`-prefixed effect bounds (or `drop($none)` to
+     explicitly relax default cleanup bounds on `Fn` / `FnMut`).
 
   So `$no_alloc FnMut<Send, s, drop($no_block)>(&Ctx) -> R`, `Box<Fn<Owned>(u64) -> u64>`,
   `$no_alloc $no_host fn(i64, i64) -> i64`, and `$no_alloc extern "C" fn(i64) -> i64`. Raw function
@@ -1038,7 +1039,11 @@ fn main() {
   same partition (`(E | E)!T` or `E!(T | T)`) remain rejected. All results match with `Ok(v)` and `Err(e)` (or `Ok(v: T)` / `Err(e: E)` for union partitions),
   including in `match`, `if Pat :=`, and `Pat := expr else`; bare type patterns on `E!T` / `!T`
   are rejected. In concrete code where both sides contain the same type (`u64!u64`), bare injection
-  is rejected as ambiguous; construct with explicit `Ok(value)` / `Err(value)`.
+  is rejected as ambiguous; construct with explicit `Ok(value)` / `Err(value)`. Concrete
+  built-in/primitive or anonymous error types (such as `string`, `str`, integers, `bool`, tuples,
+  and slices in `string!u64` or `u64!string`) cannot be implicitly injected as the failure side of
+  `E!T` — write `Err(...)` explicitly (nominal error types such as structs, enums, `distinct`
+  types, `Error`, and generic `E` parameters still inject directly).
 - `result.map_err(|e| convert(e))` consumes `E!T` and returns `U!T`. The `FnOnce(E) -> U`
   callback runs exactly once on failure and never on success. Both methods can forward a linear
   success value. The mapped result still needs handling, for example with `?`. For results with
@@ -1221,8 +1226,12 @@ needs a body. See [declarations versus facts](design/effects.md#interface-files)
     `Mutex::lock<$linear R: Owned, $E = $no_suspend>(&self, f: $no_block $E FnOnce(&mut T) -> R)`
     defaults to `$no_suspend` and accepts explicit `m.lock<$none>(|g| ...)` when suspension inside
     the callback is intended).
-  - Boxed callable types (`Box<$E Fn<Owned>(...)>`) only apply `$E` to cleanup effects when
-    `drop($E)` is written explicitly; unboxed `$E Fn(...)` continues to bound its temporary cleanup.
+  - On reusable callables (`Fn` and `FnMut`, both unboxed and `Box<...>`), prefix effects
+    (concrete `$no_alloc`, `$no_block`, `$no_suspend`, etc. and effect parameters `$E`) default
+    cleanup (`drop(...)`) to the same effects unless an explicit `drop(...)` clause is written.
+    Write `drop($none)` to keep prefix invocation bounds while leaving cleanup unbounded (for
+    example, when a helper invokes a callback under a lock and drops it after unlocking). `FnOnce`
+    remains invocation-only by default unless `drop(...)` is written explicitly.
   - Effect arguments may be passed explicitly (`<$no_alloc>`, `<$no_suspend>`, `<$none>`) or
     inferred from the callback and caller's declared effect constraints.
 - An effect attribute on a function automatically bounds its unbounded callable parameters for both

@@ -1544,7 +1544,6 @@ struct C {
     // and belongs to no enclosing item, so it gets no lifetime parameter of the struct that holds it.
     closure_input: u64,
     closure_elide_next: u64,
-    in_box_type: u64,
     last_pop_slot: u64,
     last_pop_place: u64,
     last_empty_slot: u64,
@@ -27570,17 +27569,25 @@ fn closure_bounds_text_named(out: &mut []u8, mode: u64, region: &[u8]) {
     }
     names := cleanup_bound_names();
     bits := cleanup_bound_bits_list();
-    if (mode & DROP_BOUNDS) != 0 {
+    is_once := (mode & CLOSURE_ONCE) != 0;
+    drop_b := mode & DROP_BOUNDS;
+    call_as_drop := (mode & CALL_BOUNDS) >> 8;
+    show_drop := if is_once { drop_b != 0 } else { drop_b != call_as_drop };
+    if show_drop {
         mut d := copy_bytes("drop(");
-        mut first := true;
-        for i in names.len() {
-            if (mode & bits[i]) != 0 {
-                if !first {
-                    push_bytes(&mut d, " ");
+        if drop_b == 0 {
+            push_bytes(&mut d, "$none");
+        } else {
+            mut first := true;
+            for i in names.len() {
+                if (drop_b & bits[i]) != 0 {
+                    if !first {
+                        push_bytes(&mut d, " ");
+                    }
+                    d.push(36);
+                    push_bytes(&mut d, names[i]);
+                    first = false;
                 }
-                d.push(36);
-                push_bytes(&mut d, names[i]);
-                first = false;
             }
         }
         d.push(41);
@@ -27680,7 +27687,7 @@ fn closure_property_kind(name: &[u8]) -> []u8 {
     }
     return copy_bytes("effect");
 }
-fn closure_bounds_list(c: &mut C, fnmut: bool, head: u64, regions: &mut []u64) -> u64 {
+fn closure_bounds_list(c: &mut C, fnmut: bool, head: u64, regions: &mut []u64, has_explicit_drop: &mut u64) -> u64 {
     if !eat(&mut c, "<") {
         return 0;
     }
@@ -27701,8 +27708,11 @@ fn closure_bounds_list(c: &mut C, fnmut: bool, head: u64, regions: &mut []u64) -
         name := ident(&mut c);
         // `drop($no_alloc $no_block)` / `drop($E)`: what disposing the environment is proven not to do.
         if same(name, "drop") && eat(&mut c, "(") {
+            has_explicit_drop.* = 1;
             names := cleanup_bound_names();
             values := cleanup_bound_bits_list();
+            mut saw_none := false;
+            mut saw_bound := false;
             while true {
                 if !eat(&mut c, "$") {
                     claim := ident(&mut c);
@@ -27715,34 +27725,42 @@ fn closure_bounds_list(c: &mut C, fnmut: bool, head: u64, regions: &mut []u64) -
                 if same(ep_name, "pure") {
                     property_fail(&mut c, "cleanup", "`$pure` was removed: name required effects explicitly in `drop(...)`");
                 }
-                mut cbit := 0;
-                for i in names.len() {
-                    if same(names[i], ep_name) {
-                        cbit = values[i];
-                    }
-                }
-                if cbit != 0 {
-                    if (bits & cbit) != 0 {
+                if same(ep_name, "none") {
+                    if saw_none {
                         property_fail(&mut c, "cleanup", "duplicate closure bound");
                     }
-                    bits += cbit;
+                    saw_none = true;
                 } else {
-                    ep := effect_param_index(&c, ep_name);
-                    if ep == 0 {
-                        property_fail(&mut c, "cleanup", "unknown effect or effect parameter in `drop(...)`");
-                    }
-                    ei := ep - 1;
-                    mut bv := if c.bindings.len() > ei { c.bindings[ei] } else { NO_TYPE };
-                    while (bv != NO_TYPE) && is_type_id(bv) && (ty_kind(&mut c, bv) == 10) {
-                        bv = ty_arg(&mut c, bv);
-                    }
-                    if (bv != NO_TYPE) && is_type_id(bv) && (ty_kind(&mut c, bv) == 31) {
-                        bits = bits | fx_cap_drop_bits(ty_arg(&mut c, bv));
-                    } else {
-                        if ei >= 16 {
-                            property_fail(&mut c, "cleanup", "effect parameter index exceeds 16 generic parameters");
+                    saw_bound = true;
+                    mut cbit := 0;
+                    for i in names.len() {
+                        if same(names[i], ep_name) {
+                            cbit = values[i];
                         }
-                        bits = bits | CLOSURE_DROP_EP | (1 << (32 + ei));
+                    }
+                    if cbit != 0 {
+                        if (bits & cbit) != 0 {
+                            property_fail(&mut c, "cleanup", "duplicate closure bound");
+                        }
+                        bits += cbit;
+                    } else {
+                        ep := effect_param_index(&c, ep_name);
+                        if ep == 0 {
+                            property_fail(&mut c, "cleanup", "unknown effect or effect parameter in `drop(...)`");
+                        }
+                        ei := ep - 1;
+                        mut bv := if c.bindings.len() > ei { c.bindings[ei] } else { NO_TYPE };
+                        while (bv != NO_TYPE) && is_type_id(bv) && (ty_kind(&mut c, bv) == 10) {
+                            bv = ty_arg(&mut c, bv);
+                        }
+                        if (bv != NO_TYPE) && is_type_id(bv) && (ty_kind(&mut c, bv) == 31) {
+                            bits = bits | fx_cap_drop_bits(ty_arg(&mut c, bv));
+                        } else {
+                            if ei >= 16 {
+                                property_fail(&mut c, "cleanup", "effect parameter index exceeds 16 generic parameters");
+                            }
+                            bits = bits | CLOSURE_DROP_EP | (1 << (32 + ei));
+                        }
                     }
                 }
                 if eat(&mut c, ")") {
@@ -27752,6 +27770,9 @@ fn closure_bounds_list(c: &mut C, fnmut: bool, head: u64, regions: &mut []u64) -
                     continue;
                 }
                 expect(&mut c, ",");
+            }
+            if saw_none && saw_bound {
+                property_fail(&mut c, "cleanup", "`$none` cannot be combined with other bounds in `drop(...)`");
             }
             if eat(&mut c, ">") {
                 break;
@@ -27832,7 +27853,7 @@ fn closure_bounds_list(c: &mut C, fnmut: bool, head: u64, regions: &mut []u64) -
             kind = copy_bytes("capability");
         } else if regions.len() != 0 {
             kind = copy_bytes("lifetime");
-        } else if (bits & DROP_BOUNDS) != 0 {
+        } else if ((bits & DROP_BOUNDS) != 0) || (has_explicit_drop.* != 0) {
             kind = copy_bytes("cleanup");
         }
         if kind.len() != 0 {
@@ -27843,7 +27864,7 @@ fn closure_bounds_list(c: &mut C, fnmut: bool, head: u64, regions: &mut []u64) -
         }
     }
     if head == HEAD_DYN {
-        if (bits & (DROP_BOUNDS + CALL_BOUNDS)) != 0 {
+        if ((bits & (DROP_BOUNDS + CALL_BOUNDS)) != 0) || (has_explicit_drop.* != 0) {
             property_fail(&mut c, "effect", "effect bounds are written on a callable type, not on `dyn`");
         }
         if (bits & CLOSURE_OWNED) != 0 {
@@ -32940,7 +32961,7 @@ fn substitute_effect_mode(c: &mut C, k: u64, mode: u64, map: &[u64]) -> u64 {
             if (mv != NO_TYPE) && is_type_id(mv) && (ty_kind(&mut c, mv) == 31) {
                 caps := ty_arg(&mut c, mv);
                 bound_mode = bound_mode | fx_cap_call_bits(caps);
-                if (k == 20) && (((bound_mode & (CLOSURE_ONCE + CLOSURE_BOXED)) == 0) || ((bound_mode & CLOSURE_DROP_EP) != 0)) {
+                if (k == 20) && ((bound_mode & CLOSURE_DROP_EP) != 0) {
                     bound_mode = bound_mode | fx_cap_drop_bits(caps);
                 }
             } else if (mv != NO_TYPE) && is_type_id(mv) && (ty_kind(&mut c, mv) == 9) {
@@ -33864,7 +33885,9 @@ fn spell_type(c: &mut C, signatures: bool, ty: u64) -> []u8 {
         if crs.len() == 1 {
             rname = spellable_region_name(&c, crs[0]);
         }
-        closure_bounds_text_named(&mut out, mode, rname);
+        if k != 12 {
+            closure_bounds_text_named(&mut out, mode, rname);
+        }
         out.push(40);
         params := type_args(&mut c, ty);
         for i in params.len() {
@@ -34062,7 +34085,7 @@ fn require_store_type(c: &mut C, actual: u64, expected: u64, raw_write: bool) {
         if ((k == 20) || (k == 12)) && (ty_kind(&mut c, actual) == k) && (ty_env(&mut c, actual) == 0) && ((ty_mode(&mut c, actual) & need) != need) {
             wider := ty_mode(&mut c, actual) | need;
             bounded := with_mode(&mut c, actual, wider);
-            if (same_type(&mut c, bounded, want) != 0) && ((ty_mode(&mut c, actual) & need & DROP_BOUNDS) == (need & DROP_BOUNDS)) {
+            if (same_type(&mut c, bounded, want) != 0) && ((ty_mode(&mut c, actual) & need & CALL_BOUNDS) != (need & CALL_BOUNDS)) {
                 diag_help(&mut c, "this callable's type does not bound its invocation as the target requires; pass a closure literal or a named function, or state the bound in the parameter type");
                 mut detail := copy_bytes("calling `");
                 push_bytes(&mut detail, source_type_name(&mut c, actual));
@@ -36413,7 +36436,8 @@ fn parse_dyn_object(c: &mut C) -> u64 {
     mut dyn_regions := []u64();
     mut dyn_bits := 0;
     if is(&mut c, "<") {
-        dyn_bits = closure_bounds_list(&mut c, false, HEAD_DYN, &mut dyn_regions);
+        mut dyn_has_drop := 0;
+        dyn_bits = closure_bounds_list(&mut c, false, HEAD_DYN, &mut dyn_regions, &mut dyn_has_drop);
     }
     first := ident(&mut c);
     mut m := module_copy(&mut c);
@@ -36543,9 +36567,7 @@ fn parse_type_base_slow(c: &mut C, k0: u64) -> u64 {
             } else {
                 old_union := types::replace(&mut c.no_union, 0);
                 old_opt := types::replace(&mut c.no_option, 0);
-                old_box := types::replace(&mut c.in_box_type, 1);
                 inner := parse_type(&mut c);
-                c.in_box_type = old_box;
                 c.no_union = old_union;
                 c.no_option = old_opt;
                 if (ty_kind(&mut c, inner) == 20) && (ty_env(&mut c, inner) == 0) && ((ty_mode(&mut c, inner) & CLOSURE_BOXED) == 0) {
@@ -36637,10 +36659,11 @@ fn parse_type_base_slow(c: &mut C, k0: u64) -> u64 {
         if ev != 0 {
             caps := ev - 1024;
             cbit := fx_cap_call_bits(caps);
-            if (pfx_call & cbit) != 0 {
+            if (cbit != 0) && ((pfx_call & cbit) != 0) {
                 property_fail(&mut c, "effect", "duplicate closure bound");
             }
             pfx_call = pfx_call | cbit;
+            pfx_drop_closure = pfx_drop_closure | fx_cap_drop_bits(caps);
         } else {
             ep := effect_param_index(&c, ename);
             if ep == 0 {
@@ -36654,9 +36677,7 @@ fn parse_type_base_slow(c: &mut C, k0: u64) -> u64 {
             if (bv != NO_TYPE) && is_type_id(bv) && (ty_kind(&mut c, bv) == 31) {
                 caps := ty_arg(&mut c, bv);
                 pfx_call = pfx_call | fx_cap_call_bits(caps);
-                if c.in_box_type == 0 {
-                    pfx_drop_closure = pfx_drop_closure | fx_cap_drop_bits(caps);
-                }
+                pfx_drop_closure = pfx_drop_closure | fx_cap_drop_bits(caps);
             } else {
                 if ei >= 16 {
                     property_fail(&mut c, "effect", "effect parameter index exceeds 16 generic parameters");
@@ -36666,6 +36687,7 @@ fn parse_type_base_slow(c: &mut C, k0: u64) -> u64 {
                     property_fail(&mut c, "effect", "duplicate effect parameter on callable type");
                 }
                 pfx_call = pfx_call | ebit;
+                pfx_drop_closure = pfx_drop_closure | CLOSURE_DROP_EP;
             }
         }
     }
@@ -36778,12 +36800,14 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
         // `Fn` is callable through a shared reference; `FnMut` needs exclusive access to the value;
         // `FnOnce` gives the value up to the call.
         mut closure_regions := []u64();
+        mut has_explicit_drop := 0;
         exclusive := !same(first, "Fn");
         is_once := same(first, "FnOnce");
         chead := if is_once { HEAD_CLOSURE_ONCE } else { HEAD_CLOSURE };
-        pfx_bits := pfx_call | (if is_once { pfx_drop_once } else { pfx_drop_closure });
+        explicit_bounds := closure_bounds_list(&mut c, exclusive, chead, &mut closure_regions, &mut has_explicit_drop);
+        pfx_bits := pfx_call | (if is_once || (has_explicit_drop != 0) { pfx_drop_once } else { pfx_drop_closure });
         fnmut := (exclusive.u64() + (is_once.u64() * CLOSURE_ONCE))
-            | closure_bounds_list(&mut c, exclusive, chead, &mut closure_regions)
+            | explicit_bounds
             | pfx_bits;
         expect(&mut c, "(");
         mut params := []u64();
@@ -36860,7 +36884,8 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
         mut cfn_bounds := pfx_call;
         if is(&mut c, "<") {
             mut no_regions := []u64();
-            cfn_bounds = cfn_bounds | closure_bounds_list(&mut c, false, HEAD_CFN, &mut no_regions);
+            mut cfn_has_drop := 0;
+            cfn_bounds = cfn_bounds | closure_bounds_list(&mut c, false, HEAD_CFN, &mut no_regions, &mut cfn_has_drop);
         }
         expect(&mut c, "(");
         mut params := []u64();
@@ -36945,7 +36970,8 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
         mut fn_bounds := pfx_call;
         if is(&mut c, "<") {
             mut no_regions := []u64();
-            fn_bounds = fn_bounds | closure_bounds_list(&mut c, false, HEAD_FN, &mut no_regions);
+            mut fn_has_drop := 0;
+            fn_bounds = fn_bounds | closure_bounds_list(&mut c, false, HEAD_FN, &mut no_regions, &mut fn_has_drop);
         }
         expect(&mut c, "(");
         mut params := []u64();
@@ -42979,7 +43005,6 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         local_type: s.local_type,
         closure_input: s.closure_input,
         closure_elide_next: s.closure_elide_next,
-        in_box_type: s.in_box_type,
         last_pop_slot: 0,
         last_pop_place: 0,
         last_empty_slot: 0,
@@ -83444,6 +83469,31 @@ fn adopt_value(c: &mut C, initial: Val, start: u64, end: u64, expected: u64) -> 
             fail(&mut c, "ambiguous union conversion");
         }
         if found == 1 {
+            if (c.raw == 0) && is_result_union(&mut c, expected) && (which >= result_success_count(&mut c, expected)) {
+                raw_err := args[which];
+                rk := ty_kind(&mut c, raw_err);
+                if (rk != 9) && (rk != 10) && (rk != 30) {
+                    et := base_type(&mut c, raw_err);
+                    ek := ty_kind(&mut c, et);
+                    ed := if ek == 8 { ty_arg(&mut c, et) } else { 0 };
+                    nominal_err := ((ek == 8) && !same(c.decls[ed].module, ".tuple") && !is_option_storage(&mut c, et) && !is_union(&mut c, et))
+                        || (ek == 33) || (ek == 37) || (ek == 38) || (ek == 39) || (ek == 44);
+                    if !nominal_err {
+                        mut h := copy_bytes("Grail writes `Error!Success` (`");
+                        push_bytes(&mut h, source_type_name(&mut c, expected));
+                        push_bytes(&mut h, "` fails with `");
+                        push_bytes(&mut h, source_type_name(&mut c, raw_err));
+                        push_bytes(&mut h, "`); write `Err(...)` explicitly to return a failure, or check the `Error!Success` order");
+                        diag_help(&mut c, h);
+                        mut msg := copy_bytes("bare `");
+                        push_bytes(&mut msg, source_type_name(&mut c, raw_err));
+                        push_bytes(&mut msg, "` cannot be implicitly returned as the error of `");
+                        push_bytes(&mut msg, source_type_name(&mut c, expected));
+                        push_bytes(&mut msg, "`: write `Err(...)` explicitly");
+                        fail(&mut c, msg);
+                    }
+                }
+            }
             if c.raw == 0 {
                 v = adopt_value(&mut c, v, start, end, args[which]);
             }
@@ -123026,7 +123076,6 @@ pub fn run_compiler() -> u64 {
         local_type: 0,
         closure_input: 0,
         closure_elide_next: 0,
-        in_box_type: 0,
         last_pop_slot: 0,
         last_pop_place: 0,
         last_empty_slot: 0,
