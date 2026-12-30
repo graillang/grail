@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **P0 soundness fix (index-assignment RHS mutation & `--release` `--range-facts` length invalidation):**
+  - Fixed `compiler/llvm.grl` (`rg_call` / `rg_clear_escaped` / `rg_move`): replaced broken `rg_loc(&rc, arg_reg(i))` (missing `%` prefix, causing every call's argument register lookup to return `rg_none()` and never call `rg_kill_len`) with `arg_reg_index(i)`, and killed lengths of escaped/non-frame-stored vector headers on calls, closing silent OOB writes in `--release` builds (`v[1] = v.pop().expect("x")`, `v[2] += { v.clear(); 1 }`).
+  - Fixed `compiler/native.grl` (`require_write`, `pv_lent`, `assignment`): invalidated prover length/value facts on whole-object/vector writes through `&mut` parameters and reborrow aliases (`v.pop()`, `v.clear()`, `v.* = ...`).
+  - Fixed `compiler/validate.grl` (`assign_rhs_kills_index`, `write_hit`): independent check-removal validator now scans the RHS of index assignments (`v[i] = rhs`, `v[i] op= rhs`, `v[i].f = rhs`)—which evaluates before `v[i]`—and rejects check removal if `rhs` may mutate the sequence's length or any variable in the index expression, plus catches bare `&mut` aliasing (`r := v`).
+
 - **Wave 5a & 5b (in-repo app contract adoption & Wave 1–4 regression protection):**
   - Adopted verified `$no_alloc $no_panic` (and `$no_alloc`) contracts on 32 hot-path helpers across 8 in-repo CLI apps (`apps/gwc`, `apps/gfd`, `apps/gloc`, `apps/gast`, `apps/ggrep`, `apps/gdiff`, `apps/gjson`, `apps/gfzf`), replacing wrapping index arithmetic in `apps/gfd` with provable checked arithmetic.
   - Harvested transitive dotted-path struct field refinements in the arithmetic overflow prover (`compiler/native.grl`) and stopped treating a top-level `root.f = rhs` LHS as already written while checking its own `rhs` (`compiler/validate.grl`), so local-snapshot rewrites like `head := self.head; self.head = (head + 1) % 64;` prove overflow-free in `$no_panic` methods.

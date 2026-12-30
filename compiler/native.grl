@@ -11639,7 +11639,10 @@ fn require_write(c: &mut C, slot: u64) {
     place := r.place;
     authority := r.authority;
     target := r.target;
+    rfield := r.field;
     k := ty_kind(&mut c, ty);
+    tk := if k == 7 { ty_kind(&mut c, ty_arg(&mut c, ty)) } else { k };
+    pv_whole := (rfield == 0) || (tk == 6) || (tk == 3);
     if (k == 7) && (place == 0) {
         if authority != 0 {
             r := resource(&mut c, authority - 1);
@@ -11658,6 +11661,7 @@ fn require_write(c: &mut C, slot: u64) {
                 borrow_context(&mut c, target, "modify");
                 fail(&mut c, "field write conflicts with active loan");
             }
+            if pv_whole { pv_lent(&mut c, target); }
             ownership::vec_len_clear(&mut c.check, target);
             ownership::result_handled_clear(&mut c.check, target);
         } else {
@@ -11670,6 +11674,7 @@ fn require_write(c: &mut C, slot: u64) {
                     "field assignment conflicts with live borrow or moved storage"
                 );
             }
+            if pv_whole { pv_lent(&mut c, target); }
         }
         check_drop_reborrow_conflict(&mut c, target, ty_arg(&mut c, ty));
         return;
@@ -11687,10 +11692,12 @@ fn require_write(c: &mut C, slot: u64) {
             if (guard == 0) && ownership::ancestor(&c.check, holder, place) {
                 if loan_live(&mut c, loan) != 0 {
                     allowed = 1;
-                    loop_record_access(&mut c, ownership::loan_source(&c.check, loan), true);
+                    lsrc := ownership::loan_source(&c.check, loan);
+                    loop_record_access(&mut c, lsrc, true);
                     if ownership::use_loan(&c.check, loan, 1) != 0 {
                         fail(&mut c, "write authority is suspended");
                     }
+                    if pv_whole { pv_lent(&mut c, lsrc); }
                 }
             }
         }
@@ -11698,6 +11705,7 @@ fn require_write(c: &mut C, slot: u64) {
             fail(&mut c, "write lacks checked source");
         }
         if (k == 7) && (target != 0) {
+            if pv_whole { pv_lent(&mut c, target); }
             ownership::vec_len_clear(&mut c.check, target);
             ownership::result_handled_clear(&mut c.check, target);
             check_drop_reborrow_conflict(&mut c, target, ty_arg(&mut c, ty));
@@ -11722,6 +11730,7 @@ fn require_write(c: &mut C, slot: u64) {
                 borrow_context(&mut c, place, "modify");
                 fail(&mut c, "write conflicts with active loan");
             }
+            if pv_whole { pv_lent(&mut c, place); }
             ownership::vec_len_clear(&mut c.check, place);
             ownership::result_handled_clear(&mut c.check, place);
         } else {
@@ -79185,6 +79194,19 @@ fn pv_lent(c: &mut C, place: u64) {
         }
     }
     pv_ir_wrote(&mut c, root);
+    for li in c.locals.len() {
+        lnm := c.locals[li].name.clone();
+        if (lnm.len() == 0) || (lnm[0] == 46) || same(lnm, root) {
+            continue;
+        }
+        lid := c.locals[li].id;
+        lp := place_of(&mut c, lid);
+        lt := target_of(&mut c, lid);
+        if ((lp != 0) && ownership::ancestor(&c.check, lp, place))
+            || ((lt != 0) && ownership::ancestor(&c.check, lt, place)) {
+            pv_ir_wrote(&mut c, lnm);
+        }
+    }
     return;
 }
 fn borrow_tok(c: &mut C) -> u64 {
@@ -110897,6 +110919,8 @@ fn assign_stmt(c: &mut C) {
             if j == op_at {
                 pv_ir_wrote(&mut c, path);
             }
+        } else if (op_at >= 2) && (kind_at(&mut c, op_at - 1) == 42) && (kind_at(&mut c, op_at - 2) == 46) {
+            pv_ir_wrote(&mut c, written);
         }
     }
     if through == 0 {

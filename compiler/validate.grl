@@ -3381,6 +3381,12 @@ fn write_hit(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8], i: u64
         } else if ((p == 40) || (p == 44)) && ((n == 41) || (n == 44)) && is_mut_ref_name(&t, &src, &braces, i, name) {
             return true;
         }
+        if is_mut_ref_name(&t, &src, &braces, i, name) && (!seq || !is_slice_param(&t, &src, &braces, i, name))
+            && !is_word(&t, &src, i - 1, "in") && !((p == 38) && !is_word(&t, &src, i - 1, "mut")) {
+            if (p == 261) || (p == 61) || (p == 58) || (p == 40) || (p == 44) || (p == 91) || (p == 123) {
+                return true;
+            }
+        }
     }
     return false;
 }
@@ -8032,6 +8038,69 @@ fn vlin_arith_ok(t: &[lexer::Token], src: &[u8], braces: &[u64], env: &[lexer::T
     goal := vlin_le(&target, &cap, false, 0, &mut ok);
     return ok && vlin_entails_cert(&env, &env_src, &env_braces, env_at, &facts, &aux, &goal, contracts, cert);
 }
+// Because `index_assignment` (`v[i] = rhs`, `v[i] op= rhs`, `v[i].f = rhs`) evaluates `rhs` BEFORE
+// evaluating `v[i]` and its bounds check, reject check removal if `rhs` may mutate `base`'s length
+// (for dynamic sequences) or any variable referenced by the index span `[lo, hi)`.
+fn assign_rhs_kills_index(t: &[lexer::Token], src: &[u8], braces: &[u64], hi: u64, base: &[u8], lo: u64, is_dynamic_seq: bool) -> bool {
+    if (hi >= t.len()) || (kind(&t, hi) != 93) {
+        return false;
+    }
+    mut p := hi + 1;
+    while p < t.len() {
+        kp := kind(&t, p);
+        if (kp == 46) && (p + 1 < t.len()) && ((kind(&t, p + 1) == 1) || (kind(&t, p + 1) == 42)) {
+            p += 2;
+        } else if kp == 91 {
+            mut bd: i64 = 1;
+            p += 1;
+            while (p < t.len()) && (bd > 0) {
+                k2 := kind(&t, p);
+                if k2 == 91 { bd += 1; } else if k2 == 93 { bd -= 1; }
+                p += 1;
+            }
+            if bd != 0 { return false; }
+        } else {
+            break;
+        }
+    }
+    if p >= t.len() {
+        return false;
+    }
+    op := kind(&t, p);
+    if !((op == 61) || ((262 <= op) && (op <= 268)) || (op == 275) || (op == 277) || (op == 278)) {
+        return false;
+    }
+    rhs_lo := p + 1;
+    mut rhs_hi := rhs_lo;
+    mut d: i64 = 0;
+    while rhs_hi < t.len() {
+        kr := kind(&t, rhs_hi);
+        if (d == 0) && ((kr == 59) || (kr == 125)) {
+            break;
+        }
+        if (kr == 40) || (kr == 91) || (kr == 123) { d += 1; }
+        else if (kr == 41) || (kr == 93) || (kr == 125) {
+            if d == 0 { break; }
+            d -= 1;
+        }
+        rhs_hi += 1;
+    }
+    if rhs_lo >= rhs_hi {
+        return false;
+    }
+    if is_dynamic_seq && (base.len() != 0) && writes_with(&t, &src, &braces, base, rhs_lo, rhs_hi, true, false, "", false) {
+        return true;
+    }
+    for k in lo..hi {
+        if kind(&t, k) != 1 { continue; }
+        if (k > lo) && (kind(&t, k - 1) == 46) { continue; }
+        nm := text(&t, &src, k);
+        if writes_with(&t, &src, &braces, nm, rhs_lo, rhs_hi, false, false, "", false) {
+            return true;
+        }
+    }
+    return false;
+}
 pub fn index_ok(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, lo: u64, hi: u64, contracts: bool, cert: &LinCert) -> bool {
     if (at < 2) || (kind(&t, at - 1) != 1) || (kind(&t, at - 2) == 260) {
         return false;
@@ -8057,6 +8126,9 @@ pub fn index_ok(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, lo: u64
             bpath.append(rev[ri]);
         }
         base = bpath;
+    }
+    if assign_rhs_kills_index(&t, &src, &braces, hi, base, lo, true) {
+        return false;
     }
     mut name := []u8();
     mut off: i64 = 0;
@@ -8130,6 +8202,9 @@ pub fn array_index_ok(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, l
                 base = bpath;
             }
         }
+    }
+    if assign_rhs_kills_index(&t, &src, &braces, hi, base, lo, false) {
+        return false;
     }
     mut name := []u8();
     mut off: i64 = 0;
