@@ -184,13 +184,13 @@ test('the languages overview: compile speed and scheduler panels, a language wit
   expect(compileCheck.absent).toEqual(['Go']);
   expect(compileBuild.languages.map(l => l.key)).not.toContain('go-build'); // Go's other check is not a language
   expect(lang(compileBuild, 'c').count).toBe(0); // a file without C or C++ columns: not measured, said so
-  expect(compileBuild.unmeasured).toEqual(['C (clang)', 'C (gcc)', 'C++']);
+  expect(compileBuild.unmeasured).toEqual(['C (clang)', 'C (gcc)', 'C++', 'Blood']);
   expect(compileBuild.absent).toEqual([]);
   // The scheduler: Grail's release build, rayon as Rust, oneTBB as C++; a row with one language is
   // left out, and so is a row Grail has no figure on (named in the panel's source line).
   expect(sched.programs.map(p => p.name)).toEqual(['join', 'importer rounds']);
   expect(sched.dropped).toEqual(['join, on a worker']);
-  expect(sched.absent).toEqual(['C', 'Go', 'Zig']);
+  expect(sched.absent).toEqual(['C', 'Go', 'Zig', 'Blood']);
   const rounds = sched.programs.find(p => p.name === 'importer rounds');
   expect(rounds.higher).toBe(true);
   expect(rounds.ratios).toEqual({ 'grail-llvm': 2, rayon: 1, onetbb: 4 }); // more is better: the most over each
@@ -202,10 +202,10 @@ test('the languages overview: compile speed and scheduler panels, a language wit
   expect(html).toContain('Compile speed - build - 1 measurements');
   expect(html).toContain('Compile speed - check - 1 measurements');
   expect(html).toContain('bench/results/compile.json; 4-job wall time');
-  expect(html).toContain('No C (clang), C (gcc) or C++: not measured in this file');
+  expect(html).toContain('No C (clang), C (gcc), C++ or Blood: not measured in this file');
   expect(html).toContain('bench/results/sched-rivals.json; wall time');
   expect(html).toContain('Grail LLVM, Rust rayon, C++ oneTBB');
-  expect(html).toContain('No C, Go or Zig: no scheduler twin');
+  expect(html).toContain('No C, Go, Zig or Blood: no scheduler twin');
   expect(html).toContain('Not counted, as some language here has no figure: join, on a worker');
   expect(html).not.toContain('Release builds'); // a panel without data is left out
   expect(html).not.toContain('\n');

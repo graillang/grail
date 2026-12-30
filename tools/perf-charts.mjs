@@ -11,7 +11,7 @@
 
 const escape = text => String(text).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 // One colour per language, the same in every chart; Grail's builds share the book's accent family.
-const palette = { grail: ['#d9480f', '#f08c00', '#f59f00'], c: '#4263eb', gcc: '#1c7ed6', cpp: '#c2255c', rust: '#8d5524', go: '#0b7285', zig: '#7048e8', tbb: '#2b8a3e', rayon: '#8d5524', other: '#868e96' };
+const palette = { grail: ['#d9480f', '#f08c00', '#f59f00'], c: '#4263eb', gcc: '#1c7ed6', cpp: '#c2255c', rust: '#8d5524', go: '#0b7285', zig: '#7048e8', blood: '#c92a2a', tbb: '#2b8a3e', rayon: '#8d5524', other: '#868e96' };
 function colourOf(column, grailIndex) {
   if (column.grail) return palette.grail[Math.min(grailIndex, palette.grail.length - 1)];
   const key = column.key.toLowerCase();
@@ -21,6 +21,7 @@ function colourOf(column, grailIndex) {
   if (key.startsWith('rust')) return palette.rust;
   if (key.startsWith('go')) return palette.go;
   if (key.startsWith('zig')) return palette.zig;
+  if (key.startsWith('blood')) return palette.blood;
   if (key === 'onetbb') return palette.tbb;
   if (key === 'rayon') return palette.rayon;
   return palette.other;
@@ -225,16 +226,16 @@ export function summary(files) {
 // compile file's instruction table, every program and scenario a row; the scheduler reads its wall
 // times, Grail's release (LLVM) build against rayon and oneTBB. A language without a figure on some
 // row is averaged over the rows it has, and its bar says which it lacks. Nothing is measured here.
-const languageNames = { c: 'C', cpp: 'C++', rust: 'Rust', go: 'Go', zig: 'Zig', grail: 'Grail' };
+const languageNames = { c: 'C', cpp: 'C++', rust: 'Rust', go: 'Go', zig: 'Zig', blood: 'Blood', grail: 'Grail' };
 export const overviewPanels = [
   { id: 'compile-build', label: 'Compile speed - build', files: ['compile'], table: 'compile-wall', only: /^(syn\d+|app\d+) build (cold|edited)$/, figure: '4-job wall time (20-unit flat + layered generic builds)', rows: 'measurements', missing: 'no figure for',
-    languages: [['c', 'C (clang)', 'c'], ['gcc', 'C (gcc)', 'gcc'], ['cpp', 'C++', 'cpp'], ['rust', 'Rust', 'rust'], ['go', 'Go', 'go'], ['zig', 'Zig', 'zig'], ['grail', 'Grail', 'grail']] },
+    languages: [['c', 'C (clang)', 'c'], ['gcc', 'C (gcc)', 'gcc'], ['cpp', 'C++', 'cpp'], ['rust', 'Rust', 'rust'], ['go', 'Go', 'go'], ['zig', 'Zig', 'zig'], ['blood', 'Blood', 'blood'], ['grail', 'Grail', 'grail']] },
   { id: 'compile-check', label: 'Compile speed - check', files: ['compile'], table: 'compile-wall', only: /^(syn\d+|app\d+) check (cold|edited)$/, figure: '4-job wall time (20-unit flat + layered generic checks)', rows: 'measurements', missing: 'no figure for', why: 'no check-only mode',
-    languages: [['c', 'C (clang)', 'c'], ['gcc', 'C (gcc)', 'gcc'], ['cpp', 'C++', 'cpp'], ['rust', 'Rust', 'rust'], ['zig', 'Zig', 'zig'], ['grail', 'Grail', 'grail']] },
+    languages: [['c', 'C (clang)', 'c'], ['gcc', 'C (gcc)', 'gcc'], ['cpp', 'C++', 'cpp'], ['rust', 'Rust', 'rust'], ['zig', 'Zig', 'zig'], ['blood', 'Blood', 'blood'], ['grail', 'Grail', 'grail']] },
   { id: 'release', label: 'Release builds - run time', files: ['bench-rivals', 'engine', 'parallel'], table: 'release', skip: /^chan$/, figure: 'CPU time (wall for parallel ECS; excl. chan)', rows: 'programs', missing: 'no twin of',
-    languages: [['c', 'C', 'c'], ['cpp', 'C++', 'cpp'], ['rust-release', 'Rust', 'rust'], ['go', 'Go', 'go'], ['zig-fast', 'Zig', 'zig'], ['grail-llvm', 'Grail', 'grail']] },
+    languages: [['c', 'C', 'c'], ['cpp', 'C++', 'cpp'], ['rust-release', 'Rust', 'rust'], ['go', 'Go', 'go'], ['zig-fast', 'Zig', 'zig'], ['blood-release', 'Blood', 'blood'], ['grail-llvm', 'Grail', 'grail']] },
   { id: 'dev', label: 'Development builds - run time', files: ['bench-rivals', 'engine', 'parallel'], table: 'dev', skip: /^chan$/, figure: 'CPU time (wall for parallel ECS; excl. chan)', rows: 'programs', missing: 'no twin of', why: 'dev builds not measured',
-    languages: [['go', 'Go', 'go'], ['rust-dev', 'Rust dev', 'rust'], ['zig-debug', 'Zig Debug', 'zig'], ['grail-native', 'Grail-native', 'grail']] },
+    languages: [['go', 'Go', 'go'], ['rust-dev', 'Rust dev', 'rust'], ['zig-debug', 'Zig Debug', 'zig'], ['blood-dev', 'Blood dev', 'blood'], ['grail-native', 'Grail-native', 'grail']] },
   { id: 'scheduler', label: 'Scheduler', files: ['sched-rivals'], table: 'scheduler', skip: /serial/, figure: "wall time (excl. serial fib; importer inverted)", rows: 'measurements', missing: 'no figure for', why: 'no scheduler twin',
     note: "Grail LLVM, Rust rayon, C++ oneTBB",
     languages: [['onetbb', 'C++', 'cpp'], ['rayon', 'Rust', 'rust'], ['grail-llvm', 'Grail', 'grail']] },

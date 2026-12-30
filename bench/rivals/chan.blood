@@ -1,0 +1,87 @@
+// Blood twin of bench/chan.grl: bounded MPMC channel throughput (1:1, N:1, N:M) and ping latency.
+namespace bench
+
+fn spread(producers: u64, consumers: u64, each: u64) -> u64 needs { std.tasks.Tasks } {
+    let ch = std.sync.Channel.new<u64>(64)
+    let total: u64 = 0
+    scope {
+        let receivers = Vec.new()
+        for _q in 0..consumers {
+            receivers.push(fork {
+                let sum: u64 = 0
+                loop {
+                    let item = try { ch.recv()? } catch { std.sync.ChannelClosed => { break sum } }
+                    sum = sum + item
+                }
+            })
+        }
+        scope {
+            let senders = Vec.new()
+            for p in 0..producers {
+                let pid = p
+                senders.push(fork {
+                    for i in 0..each {
+                        let _ = ch.send(pid * 1000000 + i + 1)
+                    }
+                })
+            }
+            for t in move senders {
+                std.tasks.Task.join_ok(move t)
+            }
+        }
+        std.sync.Channel.close(ch)
+        for r in move receivers {
+            total = total + std.tasks.Task.join_ok(move r)
+        }
+    }
+    std.sync.Channel.release(move ch)
+    total
+}
+
+fn ping(rounds: u64) -> u64 needs { std.tasks.Tasks } {
+    let there = std.sync.Channel.new<u64>(1)
+    let back = std.sync.Channel.new<u64>(1)
+    let v: u64 = 0
+    scope {
+        let echo = fork {
+            loop {
+                let x = try { there.recv()? } catch { std.sync.ChannelClosed => { break () } }
+                let _ = back.send(x + 1)
+            }
+        }
+        for _i in 0..rounds {
+            let _ = there.send(v)
+            v = try { back.recv()? } catch { std.sync.ChannelClosed => v }
+        }
+        std.sync.Channel.close(there)
+        std.tasks.Task.join_ok(move echo)
+    }
+    std.sync.Channel.release(move there)
+    std.sync.Channel.release(move back)
+    v
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let only: u64 = match std.sys.Env.var("CHAN_CASE") {
+            .Some(s) if s.len() > 0 => (s.byte(0).to_u64() - 48),
+            _ => 0,
+        }
+        if only == 0 || only == 1 {
+            let r = spread(1, 1, 400000)
+            std.sys.Stdio.write_out("1:1 $r\n")?
+        }
+        if only == 0 || only == 2 {
+            let r = spread(4, 1, 100000)
+            std.sys.Stdio.write_out("N:1 $r\n")?
+        }
+        if only == 0 || only == 3 {
+            let r = spread(4, 4, 100000)
+            std.sys.Stdio.write_out("N:M $r\n")?
+        }
+        if only == 0 || only == 4 {
+            let r = ping(100000)
+            std.sys.Stdio.write_out("ping $r\n")?
+        }
+    }
+}

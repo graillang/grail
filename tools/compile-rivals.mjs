@@ -28,7 +28,7 @@ import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { root } from './platforms.mjs';
-import { grailApp, rustApp, goApp, zigApp, cppApp, cApp, editApp } from './rivals/app-project.mjs';
+import { grailApp, rustApp, goApp, zigApp, cppApp, cApp, bloodApp, editApp } from './rivals/app-project.mjs';
 import { compilerOptions, grailCompiler, jsonOption, loadavg, measurer, ratio, run, toolchains, versions, writeResults } from './rivals/common.mjs';
 
 const argv = process.argv.slice(2);
@@ -217,6 +217,28 @@ const goHello = seed => `package main\n\nimport "fmt"\n\nfunc main() {\n\tfmt.Pr
 const zigHello = seed => `const std = @import("std");\n\npub fn main() !void {\n    try std.io.getStdOut().writer().print("hello, world ${seed}\\n", .{});\n}\n`;
 const cHello = seed => `#include <stdio.h>\n\nint main(void) {\n    printf("hello, world ${seed}\\n");\n    return 0;\n}\n`;
 const cppHello = seed => `#include <iostream>\n\nint main() {\n    std::cout << "hello, world ${seed}\\n";\n}\n`;
+const bloodHello = seed => `namespace bench\n\npub fn main() fails { std.sys.IoError } {\n    provide { std.sys.Host } {\n        std.sys.Stdio.write_out("hello, world ${seed}\\n")?\n    }\n}\n`;
+
+function bloodScaling(n, seed) {
+  const chunks = chunksOf(n);
+  const files = {};
+  for (let p = 0; p < chunks.length; p++) {
+    const parts = [`namespace syn.m${p}\n\n`];
+    for (const i of chunks[p]) {
+      parts.push(`struct Rec${i} {\n    a: u64,\n    b: u64,\n    name: str,\n}\n\nfn mk${i}(a: u64, b: u64) -> Rec${i} {\n    Rec${i} { a: a, b: b, name: "r${i}" }\n}\n\n@overflow(wrap)\npub fn work${i}(v: [u64], k: u64) -> u64 {\n    let total: u64 = 0\n    for i in 0..v.len() {\n        let x = v[i]\n        if x % 2 == 0 {\n            total = total + x * k % 1000\n        } else {\n            total = total + x % 7\n        }\n    }\n    let r = mk${i}(total, k)\n    let out = r.a % 100000\n    while out > 1000 {\n        out = out / 3\n    }\n    out + r.b + r.name.len()\n}\n\n`);
+    }
+    files[`src/m${p}.blood`] = parts.join('');
+  }
+  const main = [`namespace syn\n\n@overflow(wrap)\nfn sum_all() -> u64 {\n    let v: [u64; 4] = [1, 2, 3, 4]\n    let t: u64 = ${seed}\n`];
+  for (let p = 0; p < chunks.length; p++) {
+    for (const i of chunks[p]) main.push(`    t = t + syn.m${p}.work${i}(v, ${i})\n`);
+  }
+  main.push(`    t\n}\n\npub fn main() fails { std.sys.IoError } {\n    provide { std.sys.Host } {\n        let t = sum_all()\n        std.sys.Stdio.write_out("$t\\n")?\n    }\n}\n`);
+  files['src/main.blood'] = main.join('');
+  files['package.blood'] = `Package { name: "syn", entry: "syn.main" }\n`;
+  const midMod = chunks.length >> 1;
+  return { files, editFile: `src/m${midMod}.blood`, editTarget: chunks[midMod][0], multi: true };
+}
 
 // The one-body edit: the first `% 1000` in work{target} becomes `% 1001`; hello world's string changes.
 function editScaling(text, target) {
@@ -228,12 +250,15 @@ function editScaling(text, target) {
 }
 
 const goCache = join(work, 'gocache'), zigCache = join(work, 'zigcache');
-const baseEnv = { ...process.env, GOCACHE: goCache, ZIG_GLOBAL_CACHE_DIR: zigCache, CARGO_NET_OFFLINE: 'true' };
+const bloodCache = join(work, 'blood-cache'), bloodState = join(work, 'blood-state');
+mkdirSync(bloodCache, { recursive: true });
+mkdirSync(bloodState, { recursive: true });
+const baseEnv = { ...process.env, GOCACHE: goCache, ZIG_GLOBAL_CACHE_DIR: zigCache, XDG_CACHE_HOME: bloodCache, XDG_STATE_HOME: bloodState, CARGO_NET_OFFLINE: 'true' };
 const storeTemplate = join(work, 'grail-store-template');
 let templateFrom = '';
 const passes = {
-  single: { jobs: 1, env: { GRAIL_JOBS: '1', GOMAXPROCS: '1', GOFLAGS: '-mod=mod -p=1', CARGO_BUILD_JOBS: '1' } },
-  jobs4: { jobs: 4, env: { GRAIL_JOBS: '4', GOMAXPROCS: '4', GOFLAGS: '-mod=mod -p=4', CARGO_BUILD_JOBS: '4' } },
+  single: { jobs: 1, env: { GRAIL_JOBS: '1', GOMAXPROCS: '1', GOFLAGS: '-mod=mod -p=1', CARGO_BUILD_JOBS: '1', BLOOD_JOBS: '1' } },
+  jobs4: { jobs: 4, env: { GRAIL_JOBS: '4', GOMAXPROCS: '4', GOFLAGS: '-mod=mod -p=4', CARGO_BUILD_JOBS: '4', BLOOD_JOBS: '4' } },
 };
 
 const twins = option('--twins', 'hashmap,bintrees,text,json,dyncall,iterchain,ecs').split(',').filter(Boolean);
@@ -249,6 +274,7 @@ const twinEdit = {
   c: t => t.replace(/^int main\(void\) \{/m, m => `${m}\n    (void)1;`),
   gcc: t => t.replace(/^int main\(void\) \{/m, m => `${m}\n    (void)1;`),
   cpp: t => t.replace(/^int main\(\) \{/m, m => `${m}\n    (void)1;`),
+  blood: t => t.replace(/^pub fn main\(\)[^\n]*\{\s*$/m, m => `${m}\n    let _edit_marker: u64 = 1`),
 };
 
 const languages = {
@@ -320,11 +346,23 @@ const languages = {
     build: () => ['cargo', 'build', '--offline', '-q'],
     exe: 'target/debug/syn',
   },
+  blood: {
+    file: 'src/bench.blood', comment: '//', scaling: bloodScaling, app: bloodApp, hello: bloodHello,
+    fresh(dir, spec) {
+      mkdirSync(`${dir}-db`, { recursive: true });
+      mkdirSync(join(dir, 'src'), { recursive: true });
+      if (!spec.multi) writeFileSync(join(dir, 'package.blood'), 'Package { name: "bench", entry: "bench.main" }\n');
+    },
+    env: () => ({ BLOOD_CPU: 'generic' }),
+    check: (_multi, _jobs, dir) => ['blood', '--db', `${dir}-db`, 'check'],
+    build: (_multi, _jobs, dir) => ['blood', '--db', `${dir}-db`, 'build', '--dev', '-o', 'syn'],
+    exe: 'syn',
+  },
 };
 const have = toolchains();
-for (const lang of ['c', 'gcc', 'cpp', 'go', 'zig', 'rust']) if (!have[lang] || ((lang === 'c' || lang === 'gcc' || lang === 'cpp') && spawnSync('make', ['--version']).status !== 0)) delete languages[lang];
+for (const lang of ['c', 'gcc', 'cpp', 'go', 'zig', 'rust', 'blood']) if (!have[lang] || ((lang === 'c' || lang === 'gcc' || lang === 'cpp') && spawnSync('make', ['--version']).status !== 0)) delete languages[lang];
 const names = Object.keys(languages);
-const headOf = { grail: 'Grail', c: 'C (clang)', gcc: 'C (gcc)', cpp: 'C++', go: 'Go', zig: 'Zig', rust: 'Rust', 'go-build': 'Go (build to /dev/null)' };
+const headOf = { grail: 'Grail', c: 'C (clang)', gcc: 'C (gcc)', cpp: 'C++', go: 'Go', zig: 'Zig', rust: 'Rust', blood: 'Blood', 'go-build': 'Go (build to /dev/null)' };
 let failed = 0;
 
 let serial = 0;
@@ -365,9 +403,10 @@ for (const lang of names) {
     run([grail, 'build', 'main.grl'], { cwd: dir, env });
     continue;
   }
-  run(languages[lang].check(false, 1), { cwd: dir, env: { ...baseEnv, ...languages[lang].env(dir) } });
-  run(languages[lang].build(false, 1), { cwd: dir, env: { ...baseEnv, ...languages[lang].env(dir) } });
+  run(languages[lang].check(false, 1, dir), { cwd: dir, env: { ...baseEnv, ...languages[lang].env(dir) } });
+  run(languages[lang].build(false, 1, dir), { cwd: dir, env: { ...baseEnv, ...languages[lang].env(dir) } });
   rmSync(dir, { recursive: true, force: true });
+  rmSync(`${dir}-db`, { recursive: true, force: true });
 }
 
 const programs = [
@@ -417,10 +456,11 @@ for (const program of programs) {
         const edited = program.edit(lang, spec);
         // check: cold, then after the edit
         let dir = materialize(lang, spec);
-        keep(program.label, 'check cold', lang, passName, timed(lang, l.check(spec.multi, pass.jobs), dir, pass));
+        keep(program.label, 'check cold', lang, passName, timed(lang, l.check(spec.multi, pass.jobs, dir), dir, pass));
         applyEdit(dir, spec.editFile, edited);
-        keep(program.label, 'check edited', lang, passName, timed(lang, l.check(spec.multi, pass.jobs), dir, pass));
+        keep(program.label, 'check edited', lang, passName, timed(lang, l.check(spec.multi, pass.jobs, dir), dir, pass));
         rmSync(dir, { recursive: true, force: true });
+        rmSync(`${dir}-db`, { recursive: true, force: true });
         if (l.checkBuild && passName === 'single') {
           const specB = { ...spec, files: { ...spec.files, [spec.editFile]: `${l.comment} b\n${spec.files[spec.editFile]}` } };
           dir = materialize(lang, specB);
@@ -431,14 +471,15 @@ for (const program of programs) {
         }
         // build: cold, then after the edit
         dir = materialize(lang, spec);
-        keep(program.label, 'build cold', lang, passName, timed(lang, l.build(spec.multi, pass.jobs), dir, pass));
+        keep(program.label, 'build cold', lang, passName, timed(lang, l.build(spec.multi, pass.jobs, dir), dir, pass));
         const exePath = typeof l.exe === 'function' ? l.exe(spec.multi) : l.exe;
         const output = () => program.check ? run([join(dir, exePath)], { cwd: dir }).stdout.trim() : null;
         const coldOut = output();
         applyEdit(dir, spec.editFile, edited);
-        keep(program.label, 'build edited', lang, passName, timed(lang, l.build(spec.multi, pass.jobs), dir, pass));
+        keep(program.label, 'build edited', lang, passName, timed(lang, l.build(spec.multi, pass.jobs, dir), dir, pass));
         printed[lang] = [coldOut, output()];
         rmSync(dir, { recursive: true, force: true });
+        rmSync(`${dir}-db`, { recursive: true, force: true });
       }
       const differ = names.filter(x => JSON.stringify(printed[x]) !== JSON.stringify(printed.grail));
       if (program.check && differ.length) {
@@ -466,7 +507,7 @@ if (jsonPath) {
     rows: rows.filter(([name]) => keepRow(name)).map(([name, figures]) => ({ name, unit: { cpu: 's CPU', wall: 's wall', instructions: 'G instructions' }[field], values: Object.fromEntries(cols.map(k => [k, figures[k]?.[field]])) })),
   });
   writeResults(jsonPath, {
-    tool: 'compile-rivals', title: 'Compile speed against C (clang, gcc), C++, Go, Zig and rustc', commit: measuredGrail.commit, versions: v, load,
+    tool: 'compile-rivals', title: 'Compile speed against C (clang, gcc), C++, Go, Zig, rustc and Blood', commit: measuredGrail.commit, versions: v, load,
     commands: [`bun tools/compile-rivals.mjs --runs ${runs} --sizes ${sizes.join(',')} --apps ${appSizes.join(',')} --twins ${twins.join(',')}`,
       `syn1000 and syn4000 are flat 20-unit projects; app2000 is a 3-layer 20-unit dependency DAG (4 foundation + 8 domain + 8 service modules/packages/crates/TUs) using generics, interfaces/traits, Option/optional, and hash maps, edited in mid-layer unit mid4`,
       `Grail's store before each cold run: ${templateFrom}; Go's GOCACHE holds its standard library, Zig's cache its compiler_rt, and cargo uses the offline registry, so the standard library is warm for every toolchain`,
@@ -476,6 +517,7 @@ if (jsonPath) {
       'Go: check `go vet ./...`, build `go build -o syn .` (20 packages under module `syn`)',
       'Zig: check `zig build-exe -fno-emit-bin main.zig`, build `zig build-exe -O Debug -fno-llvm -fno-lld main.zig` (self-hosted x86_64 backend, 20 imported modules)',
       'Rust: check `cargo check --offline -q`, build `cargo build --offline -q` (20-crate Cargo workspace)',
+      'Blood: check `blood check`, build `BLOOD_CPU=generic blood build --dev -o syn` (package.blood with 20 source files under src/)',
       'edit: one constant in one function body inside module m10 changes; a twin gets one statement added to main'],
     tables: [
       table('compile', 'Compile speed: instructions, in one process', 'instructions', true, `User-space instructions of the tool and every process it started, every toolchain in one process, fewest of ${runs}. syn1000 and syn4000 are split across ${MODULES} modules/packages/TUs. The bar: the fastest of the others.`),

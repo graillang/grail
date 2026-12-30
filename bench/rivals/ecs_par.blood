@@ -1,0 +1,73 @@
+// Blood twin of bench/ecs_par.grl: 1M entities SoA chunks updated in parallel over 600 frames.
+// Uses pure SoA chunks of 16384 entities each (matching GRAIN = 16384) via std.tasks.par_for_chunks_mut.
+namespace bench
+
+struct Chunk {
+    px: Vec<f32>,
+    py: Vec<f32>,
+    pz: Vec<f32>,
+    vx: Vec<f32>,
+    vy: Vec<f32>,
+    vz: Vec<f32>,
+}
+
+fn update_chunk(mut c: Chunk) {
+    let dt: f32 = 0.016
+    let damping: f32 = 0.999
+    let gravity: f32 = 0.0981
+    let n = c.px.len()
+    for i in 0..n {
+        c.vx[i] = c.vx[i] * damping
+        c.vy[i] = c.vy[i] * damping - gravity * dt
+        c.vz[i] = c.vz[i] * damping
+        c.px[i] = c.px[i] + c.vx[i] * dt
+        c.py[i] = c.py[i] + c.vy[i] * dt
+        c.pz[i] = c.pz[i] + c.vz[i] * dt
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let total_n: u64 = 1000000
+        let grain: u64 = 16384
+        let chunks = Vec.new<Chunk>()
+        let x: u64 = 88172645463325252
+        let rem = total_n
+        while rem > 0 {
+            let cn = if rem < grain { rem } else { grain }
+            let px = Vec.with_capacity<f32>(cn)
+            let py = Vec.with_capacity<f32>(cn)
+            let pz = Vec.with_capacity<f32>(cn)
+            let vx = Vec.with_capacity<f32>(cn)
+            let vy = Vec.with_capacity<f32>(cn)
+            let vz = Vec.with_capacity<f32>(cn)
+            for _i in 0..cn {
+                x = x ^ (x << 13)
+                x = x ^ (x >> 7)
+                x = x ^ (x << 17)
+                px.push((x % 1000).to_i64().to_f32() * 0.5)
+                py.push(((x >> 10) % 1000).to_i64().to_f32() * 0.5)
+                pz.push(((x >> 20) % 1000).to_i64().to_f32() * 0.5)
+                vx.push(((x >> 30) % 100).to_i64().to_f32() * 0.01)
+                vy.push(((x >> 40) % 100).to_i64().to_f32() * 0.01)
+                vz.push(((x >> 50) % 100).to_i64().to_f32() * 0.01)
+            }
+            chunks.push(Chunk { px: move px, py: move py, pz: move pz, vx: move vx, vy: move vy, vz: move vz })
+            rem = rem - cn
+        }
+        for _frame in 0..600 {
+            std.tasks.par_for_chunks_mut(mut chunks, 1, { _idx, mut slice =>
+                for c in mut slice {
+                    update_chunk(mut c)
+                }
+            })
+        }
+        let sum: f64 = 0.0
+        for c in chunks {
+            for i in 0..c.px.len() {
+                sum = sum + c.px[i].to_f64() + c.py[i].to_f64() + c.pz[i].to_f64()
+            }
+        }
+        std.sys.Stdio.write_out("$sum\n")?
+    }
+}

@@ -412,6 +412,70 @@ uint64_t combine${b}(const void *x, uint64_t (*score_fn)(const void *), uint64_t
   return { files, editFile: 'mid4.c', editTarget: mid[4][0], multi: true, kind: 'app' };
 }
 
+export function bloodApp(n, seed) {
+  const { mid, top } = appDistribution(n);
+  const files = {};
+  for (let b = 0; b < 4; b++) {
+    files[`src/base${b}.blood`] = `namespace syn.base${b}
+
+pub trait Score${b} {
+    fn score(s: Self) -> u64
+}
+
+pub struct Pair${b}<A, B> {
+    pub first: A,
+    pub second: B,
+}
+
+pub fn make_pair${b}<A, B>(move a: A, move b: B) -> Pair${b}<A, B> {
+    Pair${b} { first: move a, second: move b }
+}
+
+pub fn checked_step${b}(a: u64, b: u64) -> Option<u64> {
+    if (a + b) % 13 == 0 {
+        return .None
+    }
+    .Some((a * 3 + b + ${b + 1}) % 100000)
+}
+
+pub fn combine${b}<T: Score${b}>(x: T, bias: u64) -> u64 {
+    let s = x.score()
+    match checked_step${b}(s, bias) {
+        .Some(v) => v,
+        .None => s % 997,
+    }
+}
+`;
+  }
+  for (let m = 0; m < 8; m++) {
+    const b0 = m % 4, b1 = (m + 1) % 4;
+    const parts = [`namespace syn.mid${m}\n\n`];
+    for (const i of mid[m]) {
+      parts.push(`pub struct Item${i} { pub id: u64, pub weight: u64 }\nimpl syn.base${b0}.Score${b0} for Item${i} {\n    fn score(s: Item${i}) -> u64 { (s.id * 7 + s.weight * 3) % 10000 }\n}\npub fn domain${i}(k: u64) -> u64 {\n    let it = Item${i} { id: k + ${i}, weight: (k * 5 + ${i + 1}) % 1000 }\n    let p = syn.base${b1}.make_pair${b1}(it.id, it.weight)\n    let acc = syn.base${b0}.combine${b0}(it, p.second)\n    if k % 3 == 0 {\n        let tbl = Map.new<u64, u64>()\n        tbl.insert(k, acc)\n        tbl.insert(k + 1, p.first)\n        if tbl.lookup(k) is .Some(v) { acc = acc + v % 1000 }\n    }\n    acc + p.first % 97\n}\n\n`);
+    }
+    files[`src/mid${m}.blood`] = parts.join('');
+  }
+  for (let t = 0; t < 8; t++) {
+    const m0 = t, m1 = (t + 1) % 8, b0 = t % 4;
+    const parts = [`namespace syn.top${t}\n\n`];
+    for (let idx = 0; idx < top[t].length; idx++) {
+      const i = top[t][idx];
+      const d0 = mid[m0][idx % mid[m0].length];
+      const d1 = mid[m1][idx % mid[m1].length];
+      parts.push(`pub fn service${i}(seed: u64) -> u64 {\n    let a = syn.mid${m0}.domain${d0}(seed + ${i})\n    let b = syn.mid${m1}.domain${d1}(seed + ${i + 1})\n    let p = syn.base${b0}.make_pair${b0}(a, b)\n    match syn.base${b0}.checked_step${b0}(p.first, p.second) {\n        .Some(v) => v + (a % 31),\n        .None => (a + b) % 997,\n    }\n}\n\n`);
+    }
+    files[`src/top${t}.blood`] = parts.join('');
+  }
+  const main = [`namespace syn\n\n@overflow(wrap)\nfn sum_all() -> u64 {\n    let total: u64 = ${seed}\n`];
+  for (let t = 0; t < 8; t++) {
+    for (const i of top[t]) main.push(`    total = total + syn.top${t}.service${i}(${i + 1})\n`);
+  }
+  main.push(`    total\n}\n\npub fn main() fails { std.sys.IoError } {\n    provide { std.sys.Host } {\n        let total = sum_all()\n        std.sys.Stdio.write_out("$total\\n")?\n    }\n}\n`);
+  files['src/main.blood'] = main.join('');
+  files['package.blood'] = `Package { name: "syn", entry: "syn.main" }\n`;
+  return { files, editFile: 'src/mid4.blood', editTarget: mid[4][0], multi: true, kind: 'app' };
+}
+
 export function editApp(text, target) {
   const at = text.search(new RegExp(`(fn|func|uint64_t) [dD]omain${target}\\(`));
   if (at < 0) throw new Error(`editApp: domain${target} not found`);

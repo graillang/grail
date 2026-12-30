@@ -51,6 +51,7 @@ export function versions() {
     cargo: first(['cargo', '--version']),
     go: first(['go', 'version']),
     zig: 'zig ' + first(['zig', 'version']),
+    blood: first(['blood', '--version']),
   };
 }
 
@@ -122,10 +123,11 @@ export function toolchains() {
     rust: ok(['rustc', '--version']) && ok(['cargo', '--version']),
     go: ok(['go', 'version']),
     zig: ok(['zig', 'version']),
+    blood: ok(['blood', '--version']),
     tbb: ok(['g++', '--version']) && ['/usr/include/oneapi/tbb.h', '/usr/local/include/oneapi/tbb.h'].some(existsSync),
   };
   const missing = Object.entries(have).filter(([, v]) => !v).map(([k]) => k);
-  if (missing.length) console.log(`note: not installed here, so not measured: ${missing.map(k => ({ c: 'clang', gcc: 'gcc', cpp: 'clang++', rust: 'rustc/cargo', go: 'go', zig: 'zig', tbb: 'g++ with oneTBB' })[k]).join(', ')}`);
+  if (missing.length) console.log(`note: not installed here, so not measured: ${missing.map(k => ({ c: 'clang', gcc: 'gcc', cpp: 'clang++', rust: 'rustc/cargo', go: 'go', zig: 'zig', blood: 'blood', tbb: 'g++ with oneTBB' })[k]).join(', ')}`);
   return have;
 }
 

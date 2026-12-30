@@ -1,0 +1,84 @@
+// Blood twin of bench/json.grl: build 10 MB JSON doc, parse with std.json.Doc, walk, re-encode.
+namespace bench
+
+struct Totals {
+    ints: u64,
+    strings: u64,
+    nodes: u64,
+}
+
+@overflow(wrap)
+fn walk(n: std.json.DocNode, mut t: Totals) {
+    t.nodes = t.nodes + 1
+    match n.kind() {
+        .Number => {
+            if n.as_u64() is .Some(i) {
+                t.ints = t.ints + i
+            }
+        },
+        .Str => {
+            if n.as_str_bytes() is .Some(bs) {
+                t.strings = t.strings + bs.len()
+            }
+        },
+        .Array => {
+            let it = n.elems()
+            loop {
+                if it.next(n) is .Some(elem) {
+                    walk(elem, mut t)
+                } else {
+                    break ()
+                }
+            }
+        },
+        .Object => {
+            let it = n.fields()
+            loop {
+                if it.next(n) is .Some(f) {
+                    t.strings = t.strings + f.key().len()
+                    walk(f.value, mut t)
+                } else {
+                    break ()
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sys.Host } {
+        let n: u64 = 92000
+        let buf = std.bytes.Bytes.with_capacity(n * 115)
+        buf.push_str("{\"items\":[")
+        for i in 0..n {
+            if i > 0 {
+                buf.push_byte(44)
+            }
+            buf.push_str("{\"id\":")
+            buf.push_u64(i)
+            buf.push_str(",\"name\":\"item")
+            buf.push_u64(i)
+            buf.push_str("\",\"tags\":[\"t")
+            buf.push_u64(i % 7)
+            buf.push_str("\",\"u")
+            buf.push_u64(i % 13)
+            buf.push_str("\"],\"value\":")
+            buf.push_u64(i * 37 % 100003)
+            buf.push_str(",\"nested\":{\"a\":")
+            buf.push_u64(i % 100)
+            buf.push_str(",\"b\":[1,2,3],\"label\":\"n")
+            buf.push_u64(i % 1000)
+            buf.push_str("\"}}")
+        }
+        buf.push_str("]}")
+        let text = buf.to_str()?
+        let tlen = text.len()
+        let doc = std.json.Doc.parse(text)?
+        let t = Totals { ints: 0, strings: 0, nodes: 0 }
+        walk(doc.root(), mut t)
+        let out = doc.encode()
+        let olen = out.len()
+        std.sys.Stdio.write_out("$tlen ${t.nodes} ${t.ints} ${t.strings} $olen\n")?
+    }
+}

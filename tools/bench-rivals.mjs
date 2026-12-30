@@ -50,11 +50,15 @@ const metric = option('--metric', 'cpu'); // cpu | instructions | wall
 // threads (GRAIL_WORKERS, RAYON_NUM_THREADS, OMP_NUM_THREADS, GOMAXPROCS, ZIG_THREADS, CPP_THREADS); its rows are
 // `NAME xW`. Wall time is the figure such a run is about (--metric wall).
 const workerCounts = option('--workers', '').split(',').filter(Boolean).map(Number);
-const threadEnv = w => w ? { GRAIL_WORKERS: String(w), RAYON_NUM_THREADS: String(w), OMP_NUM_THREADS: String(w), GOMAXPROCS: String(w), ZIG_THREADS: String(w), CPP_THREADS: String(w) } : {};
+const threadEnv = w => w ? { GRAIL_WORKERS: String(w), RAYON_NUM_THREADS: String(w), OMP_NUM_THREADS: String(w), GOMAXPROCS: String(w), ZIG_THREADS: String(w), CPP_THREADS: String(w), BLOOD_THREADS: String(w) } : {};
 const work = join(root, '.work/bench-rivals');
 rmSync(work, { recursive: true, force: true });
 mkdirSync(work, { recursive: true });
-const env = { ...process.env, GOCACHE: join(work, 'gocache'), ZIG_GLOBAL_CACHE_DIR: join(work, 'zigcache'), ZIG_LOCAL_CACHE_DIR: join(work, 'zigcache') };
+const bloodCache = join(work, 'blood-cache');
+const bloodState = join(work, 'blood-state');
+mkdirSync(bloodCache, { recursive: true });
+mkdirSync(bloodState, { recursive: true });
+const env = { ...process.env, GOCACHE: join(work, 'gocache'), ZIG_GLOBAL_CACHE_DIR: join(work, 'zigcache'), ZIG_LOCAL_CACHE_DIR: join(work, 'zigcache'), XDG_CACHE_HOME: bloodCache, XDG_STATE_HOME: bloodState };
 const measure = measurer(root, work);
 const measuredGrail = grailCompiler(root, chosen);
 const grailOf = dir => {
@@ -69,13 +73,13 @@ const schedTree = process.env.GRAIL_SCHED_TREE ? resolve(process.env.GRAIL_SCHED
 // reference every output is checked against, so clang is required.
 const have = toolchains();
 if (!have.c) throw new Error('clang is required: the C twin is what every output is checked against');
-const language = { cpp: 'cpp', 'rust-release': 'rust', 'rust-dev': 'rust', 'rust-native': 'rust', go: 'go', 'go-v3': 'go', 'zig-fast': 'zig', 'zig-debug': 'zig', 'zig-native': 'zig' };
+const language = { cpp: 'cpp', 'rust-release': 'rust', 'rust-dev': 'rust', 'rust-native': 'rust', go: 'go', 'go-v3': 'go', 'zig-fast': 'zig', 'zig-debug': 'zig', 'zig-native': 'zig', 'blood-release': 'blood', 'blood-dev': 'blood', 'blood-native': 'blood' };
 const present = c => !language[c] || have[language[c]];
-const headOf = { 'grail-native': 'Grail-native', 'grail-llvm': 'Grail-LLVM', c: 'C -O2', cpp: 'C++ -O2', 'rust-release': 'Rust rel', go: 'Go', 'zig-fast': 'Zig RF', 'rust-dev': 'Rust dev', 'zig-debug': 'Zig Debug', 'c-native': 'C native', 'rust-native': 'Rust native', 'go-v3': 'Go v3', 'zig-native': 'Zig native' };
-const columns = ['grail-native', 'grail-llvm', 'c', 'cpp', 'rust-release', 'go', 'zig-fast', 'rust-dev', 'zig-debug'].filter(present);
+const headOf = { 'grail-native': 'Grail-native', 'grail-llvm': 'Grail-LLVM', c: 'C -O2', cpp: 'C++ -O2', 'rust-release': 'Rust rel', go: 'Go', 'zig-fast': 'Zig RF', 'blood-release': 'Blood rel', 'rust-dev': 'Rust dev', 'zig-debug': 'Zig Debug', 'blood-dev': 'Blood dev', 'c-native': 'C native', 'rust-native': 'Rust native', 'go-v3': 'Go v3', 'zig-native': 'Zig native', 'blood-native': 'Blood native' };
+const columns = ['grail-native', 'grail-llvm', 'c', 'cpp', 'rust-release', 'go', 'zig-fast', 'blood-release', 'rust-dev', 'zig-debug', 'blood-dev'].filter(present);
 const heads = columns.map(c => headOf[c]);
-const releaseRivals = ['c', 'cpp', 'rust-release', 'go', 'zig-fast'].filter(present), devRivals = ['go', 'rust-dev', 'zig-debug'].filter(present);
-const nativeColumns = ['c-native', 'rust-native', 'go-v3', 'zig-native'].filter(present);
+const releaseRivals = ['c', 'cpp', 'rust-release', 'go', 'zig-fast', 'blood-release'].filter(present), devRivals = ['go', 'rust-dev', 'zig-debug', 'blood-dev'].filter(present);
+const nativeColumns = ['c-native', 'rust-native', 'go-v3', 'zig-native', 'blood-native'].filter(present);
 const nativeHeads = nativeColumns.map(c => headOf[c]);
 const measured = [...columns, ...nativeColumns];
 
@@ -150,10 +154,29 @@ function build(name) {
     run(['go', 'build', '-o', exe.go = join(dir, 'go-bin'), `${name}.go`], { cwd: join(dir, 'go'), env: { ...goEnv, GOAMD64: 'v1' } });
     run(['go', 'build', '-o', exe['go-v3'] = join(dir, 'go-v3'), `${name}.go`], { cwd: join(dir, 'go'), env: { ...goEnv, GOAMD64: 'v3' } });
   }
-  if (!have.zig) return exe;
-  run(['zig', 'build-exe', '-O', 'ReleaseFast', '-mcpu=native', join(rivals, `${name}.zig`), ...zigLink, `-femit-bin=${exe['zig-native'] = join(dir, 'zig-native')}`], { cwd: dir, env });
-  run(['zig', 'build-exe', '-O', 'ReleaseFast', '-mcpu=baseline', join(rivals, `${name}.zig`), ...zigLink, `-femit-bin=${exe['zig-fast'] = join(dir, 'zig-fast')}`], { cwd: dir, env });
-  run(['zig', 'build-exe', '-O', 'Debug', '-mcpu=baseline', join(rivals, `${name}.zig`), ...zigLink, `-femit-bin=${exe['zig-debug'] = join(dir, 'zig-debug')}`], { cwd: dir, env });
+  if (have.zig) {
+    run(['zig', 'build-exe', '-O', 'ReleaseFast', '-mcpu=native', join(rivals, `${name}.zig`), ...zigLink, `-femit-bin=${exe['zig-native'] = join(dir, 'zig-native')}`], { cwd: dir, env });
+    run(['zig', 'build-exe', '-O', 'ReleaseFast', '-mcpu=baseline', join(rivals, `${name}.zig`), ...zigLink, `-femit-bin=${exe['zig-fast'] = join(dir, 'zig-fast')}`], { cwd: dir, env });
+    run(['zig', 'build-exe', '-O', 'Debug', '-mcpu=baseline', join(rivals, `${name}.zig`), ...zigLink, `-femit-bin=${exe['zig-debug'] = join(dir, 'zig-debug')}`], { cwd: dir, env });
+  }
+  const bloodSrc = join(rivals, `${name}.blood`);
+  if (have.blood && existsSync(bloodSrc)) {
+    const bdir = join(dir, 'blood');
+    const bdb = join(dir, 'blood-db');
+    mkdirSync(join(bdir, 'src'), { recursive: true });
+    mkdirSync(bdb, { recursive: true });
+    cpSync(bloodSrc, join(bdir, 'src', 'bench.blood'));
+    let manifest = 'Package { name: "bench", entry: "bench.main" }\n';
+    if (ffiLib) {
+      mkdirSync(join(bdir, 'vendor', 'lib'), { recursive: true });
+      cpSync(ffiLib, join(bdir, 'vendor', 'lib', 'libffi_target.a'));
+      manifest = 'Package {\n    name: "bench",\n    entry: "bench.main",\n    ffi: Ffi {\n        symbols: ["grail_bench_abs"],\n        common: Link { lib_dirs: ["vendor/lib"], libs: ["ffi_target"] },\n    },\n}\n';
+    }
+    writeFileSync(join(bdir, 'package.blood'), manifest);
+    run(['blood', '--db', bdb, 'build', '--release', '-o', exe['blood-release'] = join(dir, 'blood-release')], { cwd: bdir, env: { ...env, BLOOD_CPU: 'generic' } });
+    run(['blood', '--db', bdb, 'build', '--dev', '-o', exe['blood-dev'] = join(dir, 'blood-dev')], { cwd: bdir, env: { ...env, BLOOD_CPU: 'generic' } });
+    run(['blood', '--db', bdb, 'build', '--release', '-o', exe['blood-native'] = join(dir, 'blood-native')], { cwd: bdir, env: { ...env, BLOOD_CPU: 'native' } });
+  }
   return exe;
 }
 
@@ -262,8 +285,8 @@ if (jsonPath) {
   });
   const figure = metric === 'wall' ? `Wall time of the whole program, best of ${runs}${workerCounts.length ? `, at ${workerCounts.join(', ')} workers` : ''}; a parallel run is about time, so this is the figure, and the load is beside it` : metric === 'instructions' ? `User-space instructions (perf_event_open, every thread), fewest of ${runs}; chosen over time because the host was loaded` : `CPU time (user + sys), best of ${runs}`;
   writeResults(jsonPath, {
-    tool: 'bench-rivals', title: 'Run time against C, C++, Rust, Go and Zig', commit: measuredGrail.commit, versions: v, load,
-    commands: [`bun tools/bench-rivals.mjs --runs ${runs}${chosen.branch ? ` --branch ${chosen.branch}` : ''}`, ...Object.entries({ 'Grail-native': 'native backend, --overflow=checked', 'Grail-LLVM': '--backend=llvm --overflow=checked, clang -O2', 'C -O2': 'clang -O2 -ffp-contract=off', 'C++ -O2': 'clang++ -std=c++20 -O2 -ffp-contract=off', 'Rust rel': 'rustc --edition 2021 -C opt-level=3', Go: 'go build (GOAMD64=v1)', 'Zig RF': 'zig build-exe -O ReleaseFast -mcpu=baseline', 'Rust dev': 'rustc --edition 2021 -C opt-level=0 -g', 'Zig Debug': 'zig build-exe -O Debug -mcpu=baseline' }).map(([k, c]) => `${k}: ${c}`)],
+    tool: 'bench-rivals', title: 'Run time against C, C++, Rust, Go, Zig and Blood', commit: measuredGrail.commit, versions: v, load,
+    commands: [`bun tools/bench-rivals.mjs --runs ${runs}${chosen.branch ? ` --branch ${chosen.branch}` : ''}`, ...Object.entries({ 'Grail-native': 'native backend, --overflow=checked', 'Grail-LLVM': '--backend=llvm --overflow=checked, clang -O2', 'C -O2': 'clang -O2 -ffp-contract=off', 'C++ -O2': 'clang++ -std=c++20 -O2 -ffp-contract=off', 'Rust rel': 'rustc --edition 2021 -C opt-level=3', Go: 'go build (GOAMD64=v1)', 'Zig RF': 'zig build-exe -O ReleaseFast -mcpu=baseline', 'Blood rel': 'BLOOD_CPU=generic blood build --release', 'Rust dev': 'rustc --edition 2021 -C opt-level=0 -g', 'Zig Debug': 'zig build-exe -O Debug -mcpu=baseline', 'Blood dev': 'BLOOD_CPU=generic blood build --dev' }).map(([k, c]) => `${k}: ${c}`)],
     tables: [
       table('release', metric === 'instructions' ? 'Release builds: instructions executed' : 'Release builds: run time', ['grail-llvm', ...releaseRivals], 'grail-llvm', 1.05, true, 'time', `${figure}. The bar: parity with clang -O2, within noise (5 %).`),
       table('dev', metric === 'instructions' ? 'Development builds: instructions executed' : 'Development builds: run time', ['grail-native', ...devRivals], 'grail-native', 1, true, 'time', `${figure}. The bar: faster than Zig Debug, Rust's dev profile and Go.`),
