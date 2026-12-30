@@ -644,8 +644,8 @@ fn main() { b := Boxed { v: 21u64 }; println(f"{b.dbl()}"); }`, { expect: 'ok', 
     );
     const t08DeliberateRefusals = new Map([
       ['containers_x_element_kind_borrow_u64__T', 'ungrouped &T? is forbidden by grammar; must write (&T)?'],
-      ['containers_x_element_kind_linear_map_value', 'E6201: Map drops overwritten/remaining values and cannot hold linear values'],
-      ['containers_x_element_kind_result_E_u64__map_value', 'E6201: Map drops overwritten/remaining values and cannot hold must-handle E!T values'],
+      ['containers_x_element_kind_linear_map_value', 'E6202: linear Map requires handling insert() return and draining the map'],
+      ['containers_x_element_kind_result_E_u64__map_value', 'E6200: must-handle Result Map requires handling insert() return and draining the map'],
     ]);
     for (const e of m1) {
       if (t08DeliberateRefusals.has(e.name)) {

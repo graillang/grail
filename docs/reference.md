@@ -244,7 +244,11 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
   explicit one is harmless). `contains`, `get`, `get_mut`, `remove`, and `m[key]` accept borrowed
   keys via `hashmap::BorrowedKey<K>` (`&str` for `string` and `&str`, `&[u8]` for `[]u8` and `&[u8]`, `&[T]` for `[]T` and `&[T]`, plus `&K` and auto-reborrowed `&mut K` / `&mut [T]`) with
   zero allocation; nested map indexed assignment (`m["a"]["b"] = 2`, `m["a"]["b"] += 1`) and
-  consuming map iteration (`for k, v in m`) work directly.
+  consuming map iteration (`for k, v in m`) work directly. `Map<K, $linear V>` supports
+  `$linear` and must-handle value types: `insert` and `remove` return `V?` (must be handled),
+  non-empty map literals with linear values are refused, known-empty `[:]` drops cleanly, and
+  non-empty linear maps must be consumed via `for k, v in m` (no early `break`/`return`),
+  `m.into_values() -> []V`, or `m.into_vecs() -> ([]K, []V)`.
 - **Tuples:** `(A, B, ...)`, accessed by `.0`, `.1`, and destructured with `(a, b) := pair;`.
 - **Owned heap boxes:** `Box<T>`, allocated explicitly with `Box::new(expr)` — including nested
   `Box<Box<Fn<..>>>` and borrowed payloads (`Box<&T>`, `Box<&mut T>`, `Box<(&T)?>`,
@@ -1533,8 +1537,11 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
     `_relaxed`, `_acquire`, `_release`, and `_acqrel` variants, plus `fence()`, `fence_acquire()`,
     `fence_release()`, and `spin_hint()`. On fieldless enums, `load`, `store`, `swap`,
     `compare_exchange`, and `compare_exchange_weak` (and their ordering variants) are available.
-- **Channels (`lib/chan`):** Bounded MPMC `chan::bounded<T>(capacity)` with `send`, `try_send`,
-  `send_until`, `recv`, `try_recv`, `recv_until`, `close`, `is_closed`, `select2`, and `select_any`.
+- **Channels (`lib/chan`):** Bounded MPMC `chan::bounded<$linear T>(capacity)` with `send`
+  (droppable `T`), `send_checked` / `try_send` / `send_until` (returning `Refused<T>!()` so linear
+  values are never dropped on failure), `recv`, `try_recv`, `recv_until`, `close`, `is_closed`,
+  `close_drain(self) -> []T`, `select2`, and `select_any`. A `Channel<Linear>` is itself linear
+  (`E6202` if dropped) and must be consumed with `close_drain()`.
 - **Deterministic simulation testing (`lib/sim`):** Zero-libc fault-injecting virtual I/O
   integrated with `GRAIL_TEST_SCHED_SEED` and virtual time: `sim::env_seed`, `sim::now_ms`,
   `sim::sleep_ms`, `sim::SimRng`, crash-consistent `sim::SimFs` (`sim::FsFaults`, `write_atomic`,

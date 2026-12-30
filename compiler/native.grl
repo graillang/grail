@@ -14129,9 +14129,12 @@ fn drop_impl_registered(c: &mut C, ty: u64) {
         params := c.decls[d].types;
         args := type_args(&mut c, ty);
         mut every := (args.len() == params) && (args.len() != 0);
+        dbounds := declaration_bounds(&c, d);
         for i in args.len() {
             a := args[i];
             if (ty_kind(&mut c, a) != 9) || (ty_arg(&mut c, a) != i) {
+                every = false;
+            } else if (i < dbounds.len()) && ((dbounds[i] & 36) == 32) && ((ty_mode(&mut c, a) & 36) == 0) {
                 every = false;
             }
         }
@@ -30468,6 +30471,9 @@ fn impl_match_args(c: &mut C, id: u64, actual: u64, wanted: &[u64]) -> (bool, []
                     if !owned_walk(&mut c, bty, &mut tr) {
                         return (false, []u64());
                     }
+                }
+                if (c.implementations[id - 1].contract == c.drop_iface) && ((mask & 32) == 0) && must_handle(&mut c, bty) {
+                    return (false, []u64());
                 }
             }
         }
@@ -55684,6 +55690,9 @@ fn dr_header(c: &mut C, out: &mut []u8, name: &[u8], iface: &[u8], field_bound: 
                 push_bytes(&mut out, source_type_name(&mut c, bits / 8));
                 continue;
             }
+            if (bits & 36) == 32 {
+                push_bytes(&mut out, "$linear ");
+            }
             push_bytes(&mut out, tname);
             mut more := 0;
             if (bits & 1) != 0 {
@@ -56414,6 +56423,9 @@ fn dr_default_block(c: &mut C, out: &mut []u8, d: u64, name: &[u8], is_enum: u64
                 push_bytes(&mut out, ": ");
                 push_bytes(&mut out, source_type_name(&mut c, bits / 8));
                 continue;
+            }
+            if (bits & 36) == 32 {
+                push_bytes(&mut out, "$linear ");
             }
             push_bytes(&mut out, tname);
             mut more := 0;
@@ -81594,6 +81606,18 @@ fn obligation_walk(c: &mut C, ty: u64) -> u64 {
             most = got;
         }
     }
+    if (c.decls[d].regions == 0) && ((c.decls[d].transfer != 0) || (c.decls[d].share != 0)) {
+        args := type_args(&mut c, t);
+        dbounds := declaration_bounds(&c, d);
+        for i in args.len() {
+            if (i < dbounds.len()) && ((dbounds[i] & 36) == 32) {
+                got := obligation(&mut c, args[i]);
+                if most < got {
+                    most = got;
+                }
+            }
+        }
+    }
     return most;
 }
 // Whether the value at `place` (of type `ty`) still holds a result that dropping it would lose: not
@@ -81628,9 +81652,11 @@ fn obligation_remains(c: &mut C, ty: u64, place: u64, minimum: u64) -> bool {
     if (c.decls[d].is_enum != 0) || ((c.decls[d].module.len() != 0) && (c.decls[d].module[0] == 46) && !same(c.decls[d].module, ".tuple") && !same(c.decls[d].module, ".closure")) {
         return true;
     }
+    mut any_field_oblig := false;
     for i in c.decls[d].count {
         fty := field_type(&mut c, t, i);
         if obligation(&mut c, fty) >= minimum {
+            any_field_oblig = true;
             mut member := 0;
             for j in c.members.len() {
                 if (c.members[j].base == place) && (c.members[j].field == i) {
@@ -81641,6 +81667,9 @@ fn obligation_remains(c: &mut C, ty: u64, place: u64, minimum: u64) -> bool {
                 return true;
             }
         }
+    }
+    if !any_field_oblig {
+        return true;
     }
     return false;
 }
@@ -81655,7 +81684,8 @@ fn require_handled(c: &mut C, ty: u64, place: u64, slot: u64) {
     if !obligation_left(&mut c, ty, place) {
         return;
     }
-    if (ty_kind(&mut c, base_type(&mut c, ty)) == 6) && (ownership::vec_len_get(&c.check, place) == 1) {
+    if ((ty_kind(&mut c, base_type(&mut c, ty)) == 6) || is_map_type(&mut c, base_type(&mut c, ty)))
+        && (ownership::vec_len_get(&c.check, place) == 1) {
         return;
     }
     t := base_type(&mut c, ty);
@@ -90917,7 +90947,7 @@ fn pat_check(c: &mut C, a: &mut patterns::PatArena, pid: u64, ty0: u64, byref: u
         if c.decls[d].opaque != 0 {
             fail_at(&mut c, at, "a record pattern needs a Grail record, not an opaque handle");
         }
-        if (byref == 0) && (drop_type(&mut c, ty) != 0) {
+        if (byref == 0) && (drop_type(&mut c, ty) != 0) && ((c.unsafe_depth == 0) || !same(c.module, c.decls[d].module)) {
             fail_at(&mut c, at, "a value that implements Drop cannot be destructured; match &p binds its fields as references");
         }
         is_inferred := (a.pats[pid].flags & patterns::PF_STRUCT_INFERRED) != 0;
@@ -98791,7 +98821,11 @@ fn map_new(c: &mut C, ty: u64) -> Val {
     mut args := []Val();
     args.push(val(first, 0));
     args.push(val(second, 0));
-    return map_call(&mut c, "with_seed", ty, args);
+    out := map_call(&mut c, "with_seed", ty, args);
+    if (c.raw == 0) && must_handle(&mut c, ty) {
+        ownership::vec_len_set(&mut c.check, place_of(&mut c, out.t), 1);
+    }
+    return out;
 }
 fn context_value(c: &mut C, expected: u64) -> Val {
     start := c.pos;
@@ -98808,6 +98842,10 @@ fn context_value(c: &mut C, expected: u64) -> Val {
     return v;
 }
 fn map_literal_insert(c: &mut C, map: Val, key: Val, value: Val) {
+    if (c.raw == 0) && must_handle(&mut c, value.ty) {
+        diag_help(&mut c, "create an empty map `[:]` and call `m.insert(k, v)` so any overwritten entry (`V?`) is handled explicitly");
+        fail(&mut c, "map literals cannot contain linear or must-handle values (duplicate keys would silently drop an entry)");
+    }
     receiver := place_slot(&mut c, map.t, map.ty, 1);
     mut args := []Val();
     args.push(receiver);
@@ -109490,9 +109528,10 @@ fn map_loop(c: &mut C, name: &[u8], value_name: &[u8], map: Val, loopbase: u64) 
     }
     if owned_map {
         pv_ir_open(&mut c);
+        consumes_linear := (c.raw == 0) && must_handle(&mut c, mapty);
         mut init_args := []Val();
         init_args.push(map);
-        it := map_call(&mut c, "map_into_iter", mapty, init_args);
+        it := map_call(&mut c, if consumes_linear { "map_drain" } else { "map_into_iter" }, mapty, init_args);
         bind(&mut c, copy_bytes("__map_it"), it.ty, it.t, 1);
         mut open := c.pos;
         while kind_at(&mut c, open) != 123 {
@@ -109547,17 +109586,17 @@ fn map_loop(c: &mut C, name: &[u8], value_name: &[u8], map: Val, loopbase: u64) 
         mark(&mut c, head);
         mut has_args := []Val();
         has_args.push(place_slot(&mut c, it.t, it.ty, 0));
-        has := map_call(&mut c, "map_into_has_next", mapty, has_args);
+        has := map_call(&mut c, if consumes_linear { "map_drain_len" } else { "map_into_has_next" }, mapty, has_args);
         branch_if_nz(&mut c, has.t, false, end);
         iteration := c.locals.len();
         entry := ownership::snapshot(&c.check);
         mut kargs := []Val();
         kargs.push(place_slot(&mut c, it.t, it.ty, 1));
-        kv_k := map_call(&mut c, "map_into_next_key", mapty, kargs);
+        kv_k := map_call(&mut c, if consumes_linear { "map_drain_pop_key" } else { "map_into_next_key" }, mapty, kargs);
         bind(&mut c, name.to_vec(), kv_k.ty, kv_k.t, 0);
         mut vargs := []Val();
         vargs.push(place_slot(&mut c, it.t, it.ty, 1));
-        kv_v := map_call(&mut c, "map_into_next_value", mapty, vargs);
+        kv_v := map_call(&mut c, if consumes_linear { "map_drain_pop_value" } else { "map_into_next_value" }, mapty, vargs);
         bind(&mut c, value_name.to_vec(), kv_v.ty, kv_v.t, 0);
         c.terminated = 0;
         pv_loop_kill(&mut c, open, loopend);
@@ -109585,6 +109624,14 @@ fn map_loop(c: &mut C, name: &[u8], value_name: &[u8], map: Val, loopbase: u64) 
         if c.hasbreak != 0 {
             ownership::merge(&mut c.check, &lf.breaks);
         }
+        if consumes_linear && (lf.hasbreak != 0) {
+            diag_help(&mut c, "the loop drops the remaining map entries when it breaks: consume every entry, or drain with `m.into_values()` / `m.into_vecs()`");
+            if holds_linear(&mut c, mapty) {
+                fail(&mut c, "linear value must be consumed");
+            } else {
+                fail(&mut c, "result must be handled");
+            }
+        }
         c.brk = oldb;
         c.cont = oldc;
         c.loopmark = oldmark;
@@ -109597,7 +109644,12 @@ fn map_loop(c: &mut C, name: &[u8], value_name: &[u8], map: Val, loopbase: u64) 
         while iteration < c.locals.len() {
             c.locals.pop() ?? panic("c.locals is not empty");
         }
+        old_ignoring := c.ignoring;
+        if consumes_linear {
+            c.ignoring = 1;
+        }
         cleanup(&mut c, loopbase);
+        c.ignoring = old_ignoring;
         pop_resources(&mut c, loopbase);
         while locals_base < c.locals.len() {
             c.locals.pop() ?? panic("c.locals is not empty");
@@ -111390,7 +111442,7 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
                     // guard bonds via `projected_source`.
                     ak := ty_kind(&mut c, a);
                     shared_elem := ((ak == 5) || (ak == 7) || (ak == 27)) && (ty_mode(&mut c, a) == 0);
-                    copy_elem := scalar(&mut c, a) || type_is_copy(&mut c, a, 0);
+                    copy_elem := scalar(&mut c, a) || (((ak != 10) || spec_is_copy(&mut c, a)) && type_is_copy(&mut c, a, 0));
                     if shared_elem && (ty_kind(&mut c, v.ty) == 6) {
                         shared_copy = 1;
                     } else if (!copy_elem) && (ty_kind(&mut c, v.ty) == 6) {

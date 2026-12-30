@@ -38,7 +38,7 @@ use time;
 // for whichever of several channels has a value first. A send that cannot complete hands its value
 // back (`Refused`). A slot holds one word whatever `T` is (`value_at`): a large value sent often is
 // better sent as `Box<T>`, one box the receiver keeps.
-pub unsafe struct Channel<T>: Send(T: Send), Share(T: Send) {
+pub unsafe struct Channel<$linear T>: Send(T: Send), Share(T: Send) {
     // One block: `head`, `tail` and the two waiting counts each on a cache line of their own (as
     // crossbeam pads them), then the slots, a stamp word and a value word each. `block` is what
     // `alloc` gave and `base` the first 64-byte boundary in it. `cells` holds one `Atomic<u64>`
@@ -60,7 +60,7 @@ pub unsafe struct Channel<T>: Send(T: Send), Share(T: Send) {
 
 // Why a send handed its value back.
 $derive(Error)
-pub enum Refused<T> {
+pub enum Refused<$linear T> {
     Full(T),
     Closed(T),
     TimedOut(T),
@@ -68,14 +68,14 @@ pub enum Refused<T> {
 }
 
 // What `select2` received.
-pub enum Selected2<A, B> {
+pub enum Selected2<$linear A, $linear B> {
     First(A),
     Second(B),
     Closed
 }
 
 // What `select_any` received: the value and the index of the channel it came from.
-pub struct Picked<T> {
+pub struct Picked<$linear T> {
     pub index: u64,
     pub value: T
 }
@@ -97,11 +97,11 @@ const STAMPS: u64 = 4;
 const SLOTS: u64 = 256;
 
 // A channel holding at most `capacity` values (at least one).
-pub fn bounded<T>(capacity: u64) -> Channel<T> {
+pub fn bounded<$linear T>(capacity: u64) -> Channel<T> {
     Channel<T>::bounded(capacity)
 }
 
-impl<T> Channel<T> {
+impl<$linear T> Channel<T> {
     pub fn bounded(capacity: u64) -> Channel<T> {
         mut n := capacity;
         if n == 0 {
@@ -234,7 +234,7 @@ fn fire_selectors(list: &mut []u64) -> u64 {
     0
 }
 
-impl<T> Channel<T> {
+impl<$linear T> Channel<T> {
     // The atomic word the table names at `k`, for as long as the channel is borrowed.
     fn cell(&self, k: u64) -> &Atomic<u64> {
         unsafe {
@@ -397,9 +397,8 @@ impl<T> Channel<T> {
 // A value received crosses between threads, so it may hold no borrow. `recv_with` and `send_with` are
 // the one receive and the one send, parameterised by how long they may wait: they spin, snooze and
 // park exactly as described at the top, and only the park step differs - `Never` answers instead.
-impl<T: Owned> Channel<T> {
+impl<$linear T: Owned> Channel<T> {
     fn recv_with(&self, patience: Patience) -> time::WaitError!T? {
-        nothing: T? = None;
         mut waits := true;
         match patience {
             .Never => {
@@ -415,13 +414,10 @@ impl<T: Owned> Channel<T> {
             if stamp == head.wrap_add(1) {
                 seen := self.cell(HEAD).compare_exchange(head, self.next(head, index));
                 if seen == head {
-                    mut v: T? = None;
-                    unsafe {
-                        v = Some(self.value_at(index).slot_read());
-                    }
+                    v := unsafe { self.value_at(index).slot_read() };
                     self.cell(STAMPS + index).store_release(head.wrap_add(self.lap));
                     self.wake_sender();
-                    return v;
+                    return Some(v);
                 }
                 head = seen;
                 step = spin(step);
@@ -436,11 +432,11 @@ impl<T: Owned> Channel<T> {
                     tail := self.cell(TAIL).load_relaxed();
                     if tail.wrap_sub(tail & self.mark) == head {
                         if (tail & self.mark) != 0 {
-                            return nothing;
+                            return None;
                         }
                         match patience {
                             .Never => {
-                                return nothing;
+                                return None;
                             },
                             .Forever => {
                                 if step > PATIENCE {
@@ -544,9 +540,59 @@ impl<T: Owned> Channel<T> {
         }
     }
 
+    // Wait for room and send `value`: hands `value` back in `Refused<T>` when closed, timed out,
+    // or cancelled so linear values are never lost.
+    pub fn send_checked(&self, value: T) -> Refused<T>!() {
+        self.send_with(value, .Forever)
+    }
+    // Send only if there is room now: `Full` or `Closed` hands the value back.
+    pub fn try_send(&self, value: T) -> Refused<T>!() {
+        self.send_with(value, .Never)
+    }
+    // Send, waiting for room until `deadline`: `TimedOut`, `Cancelled` (the task's scope) or
+    // `Closed` hands the value back.
+    pub fn send_until(&self, value: T, deadline: time::Instant) -> Refused<T>!() {
+        self.send_with(value, .Until(deadline))
+    }
+    // Wait for a value; None once the channel is closed and empty, or Cancelled / TimedOut when the
+    // task's scopes stop the wait.
+    pub fn recv(&self) -> time::WaitError!T? {
+        self.recv_with(.Forever)
+    }
+    // A value if one is there now; None when the ring is empty or closed (`is_closed` tells which).
+    pub fn try_recv(&self) -> T? {
+        match self.recv_with(.Never) {
+            Ok(v) => v,
+            Err(_) => None,
+        }
+    }
+    // Wait for a value until `deadline`: `Some(value)`, `None` once closed and empty, or
+    // `TimedOut` / `Cancelled`. A deadline in nanoseconds is `time::at_ns(deadline_ns)`.
+    pub fn recv_until(&self, deadline: time::Instant) -> time::WaitError!T? {
+        self.recv_with(.Until(deadline))
+    }
+    // Close the channel, drain every remaining buffered item into a vector, and free the channel
+    // storage without implicitly dropping elements. Consumes `self`, discharging linearity for
+    // `Channel<Linear>`.
+    pub fn close_drain(self) -> []T {
+        self.close();
+        mut out := []T();
+        while Some(v) := self.try_recv() {
+            out.push(v);
+        }
+        unsafe {
+            Channel { block, cells, .. } := self;
+            cells.free();
+            block.free();
+        }
+        out
+    }
+}
+
+impl<T: Owned> Channel<T> {
     // Wait for room and send `value`: true when it was sent, false when the channel is closed. A
-    // wait that answers Cancelled or TimedOut (the task's scopes) drops the value; `send_until`
-    // hands it back instead.
+    // wait that answers Cancelled or TimedOut (the task's scopes) drops the value; `send_checked`
+    // and `send_until` hand it back instead (required for `$linear` values).
     pub fn send(&self, value: T) -> time::WaitError!bool {
         match self.send_with(value, .Forever) {
             Err(refused) => {
@@ -571,35 +617,12 @@ impl<T: Owned> Channel<T> {
             }
         }
     }
-    // Send only if there is room now: `Full` or `Closed` hands the value back.
-    pub fn try_send(&self, value: T) -> Refused<T>!() {
-        self.send_with(value, .Never)
-    }
-    // Send, waiting for room until `deadline`: `TimedOut`, `Cancelled` (the task's scope) or
-    // `Closed` hands the value back.
-    pub fn send_until(&self, value: T, deadline: time::Instant) -> Refused<T>!() {
-        self.send_with(value, .Until(deadline))
-    }
-    // Wait for a value; None once the channel is closed and empty, or Cancelled / TimedOut when the
-    // task's scopes stop the wait.
-    pub fn recv(&self) -> time::WaitError!T? {
-        self.recv_with(.Forever)
-    }
-    // A value if one is there now; None when the ring is empty or closed (`is_closed` tells which).
-    pub fn try_recv(&self) -> T? {
-        self.recv_with(.Never) ?? None
-    }
-    // Wait for a value until `deadline`: `Some(value)`, `None` once closed and empty, or
-    // `TimedOut` / `Cancelled`. A deadline in nanoseconds is `time::at_ns(deadline_ns)`.
-    pub fn recv_until(&self, deadline: time::Instant) -> time::WaitError!T? {
-        self.recv_with(.Until(deadline))
-    }
 }
 
 // Waits for a value on `a` or `b`, whichever has one first; `Closed` once both are closed and
 // empty; `TimedOut`/`Cancelled` with a deadline. The first channel tried alternates per pass, so a
 // busy channel does not starve the other.
-pub fn select2<A: Owned, B: Owned>(
+pub fn select2<$linear A: Owned, $linear B: Owned>(
     a: &Channel<A>,
     b: &Channel<B>,
     deadline: time::Instant?
@@ -660,11 +683,10 @@ pub fn select2<A: Owned, B: Owned>(
 // The same over any number of channels of one type, kept together in one vector (share it as an
 // `rc::Arc<Channel<T>[]>`): the value and its channel's index, or None once every channel is closed
 // and empty.
-pub fn select_any<T: Owned>(
+pub fn select_any<$linear T: Owned>(
     chans: &[Channel<T>],
     deadline: time::Instant?
 ) -> time::WaitError!Picked<T>? {
-    nothing: Picked<T>? = None;
     sel := Box::new(Selector { gate: Mutex::new(0), wake: sync::Condition::new() });
     at := unsafe { (&sel).ptr().cast(u64).read() };
     n := chans.len();
@@ -697,7 +719,7 @@ pub fn select_any<T: Owned>(
             }
         }
         if closed == n {
-            return nothing;
+            return None;
         }
         turn += 1;
         if timed {
