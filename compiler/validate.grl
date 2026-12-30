@@ -240,15 +240,28 @@ fn vd_byte_lit(t: &[lexer::Token], src: &[u8], i: u64) -> i64 {
     if (e0 != s0 + 4) || (b > 127) { return -1; }
     return b.u64().i64();
 }
-fn literal(t: &[lexer::Token], src: &[u8], i: u64) -> i64 {
-    if kind(&t, i) == 6 {
-        return vd_byte_lit(&t, &src, i);
+fn vd_decimal_bytes(v0: u64) -> []u8 {
+    if v0 == 0 {
+        mut z := []u8();
+        z.push(48);
+        return z;
     }
-    if kind(&t, i) != 2 {
-        return -1;
+    mut rev := []u8();
+    mut v := v0;
+    while v > 0 {
+        rev.push((48 + (v % 10)).u8());
+        v = v / 10;
     }
-    s0 := start(&t, i);
-    mut e0 := end(&t, i);
+    mut out := []u8();
+    mut i := rev.len();
+    while i > 0 {
+        i -= 1;
+        out.push(rev[i]);
+    }
+    return out;
+}
+fn vd_strip_int_suffix_end(src: &[u8], s0: u64, e_in: u64) -> u64 {
+    mut e0 := e_in;
     if e0 > s0 + 2 {
         if (e0 > s0 + 3) && ((src[e0 - 3] == 117) || (src[e0 - 3] == 105))
             && (((src[e0 - 2] == 49) && (src[e0 - 1] == 54))
@@ -259,17 +272,45 @@ fn literal(t: &[lexer::Token], src: &[u8], i: u64) -> i64 {
             e0 -= 2;
         }
     }
+    return e0;
+}
+fn literal(t: &[lexer::Token], src: &[u8], i: u64) -> i64 {
+    if kind(&t, i) == 6 {
+        return vd_byte_lit(&t, &src, i);
+    }
+    if kind(&t, i) != 2 {
+        return -1;
+    }
+    mut s0 := start(&t, i);
+    e0 := vd_strip_int_suffix_end(&src, s0, end(&t, i));
+    mut base: i64 = 10;
+    if (s0 + 2 < e0) && (src[s0] == 48) {
+        mark := src[s0 + 1] | 32;
+        if mark == 120 { base = 16; s0 += 2; }
+        else if mark == 98 { base = 2; s0 += 2; }
+        else if mark == 111 { base = 8; s0 += 2; }
+    }
     mut v: i64 = 0;
+    mut saw := false;
     for k in s0..e0 {
         b := src[k];
         if b == 95 {
             continue;
         }
-        if (b < 48) || (b > 57) || (v > LIMIT / 10) {
+        mut d: i64 = -1;
+        if base == 16 {
+            d = vd_hex_digit(b);
+        } else if (b >= 48) && (b <= 57) {
+            dv := (b.u64() - 48).i64();
+            if dv < base { d = dv; }
+        }
+        if (d < 0) || (v > (LIMIT - d) / base) {
             return -1;
         }
-        v = v * 10 + (b.u64() - 48).i64();
+        v = v * base + d;
+        saw = true;
     }
+    if !saw { return -1; }
     return v;
 }
 // Validate a constant divisor without building a graph for an unconditional fact.
@@ -282,9 +323,10 @@ pub fn positive_literal(t: &[lexer::Token], src: &[u8], at: u64) -> bool {
     }
     // The parser has already checked radix, spelling and fit. Test the digits
     // directly, including values above the graph's signed weight limit. Skip
-    // the radix marker (in particular, the `b` of a binary literal).
+    // the radix marker (in particular, the `b` of a binary literal) and any
+    // in-token integer suffix.
     mut i := start(&t, at);
-    stop := end(&t, at);
+    stop := vd_strip_int_suffix_end(&src, i, end(&t, at));
     if (i + 2 < stop) && (src[i] == 48) {
         mark := src[i + 1] | 32;
         if (mark == 98) || (mark == 111) || (mark == 120) { i += 2; }
@@ -372,6 +414,26 @@ fn strip(t: &[lexer::Token], braces: &[u64], lo: &mut u64, hi: &mut u64) {
 }
 // The value of [lo, hi) when it is made of decimal literals with `+`, `-`, `*`, `/` and `%` (checked
 // arithmetic: a result outside [0, 2^62) is not folded); -1 otherwise.
+fn vd_has_narrow_or_signed_suffix(t: &[lexer::Token], src: &[u8], lo: u64, hi: u64) -> bool {
+    for i in lo..hi {
+        if kind(&t, i) == 2 {
+            s0 := start(&t, i);
+            e0 := end(&t, i);
+            if vd_strip_int_suffix_end(&src, s0, e0) != e0 {
+                // In-token suffix: allow only u64.
+                if !((e0 > s0 + 3) && (src[e0 - 3] == 117) && (src[e0 - 2] == 54) && (src[e0 - 1] == 52)) {
+                    return true;
+                }
+            }
+            if (i + 1 < hi) && (kind(&t, i + 1) == 1) && (t[i].end == t[i + 1].start) {
+                if !is_word(&t, &src, i + 1, "u64") {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
 fn fold(t: &[lexer::Token], src: &[u8], braces: &[u64], lo0: u64, hi0: u64) -> i64 {
     mut lo := lo0;
     mut hi := hi0;
@@ -381,7 +443,7 @@ fn fold(t: &[lexer::Token], src: &[u8], braces: &[u64], lo0: u64, hi0: u64) -> i
         if lv >= 0 { return lv; }
         if kind(&t, lo) == 1 {
             nm := text(&t, &src, lo);
-            if (nm.len() != 0) && (nm[0] >= 65) && (nm[0] <= 90) && !is_local_in_fn(&t, &src, &braces, lo, nm) {
+            if (nm.len() != 0) && !is_local_in_fn(&t, &src, &braces, lo, nm) {
                 return constant(&t, &src, &braces, nm);
             }
         }
@@ -395,17 +457,43 @@ fn fold(t: &[lexer::Token], src: &[u8], braces: &[u64], lo0: u64, hi0: u64) -> i
     if hi <= lo + 2 {
         return -1;
     }
+    // Compound folds only over unsuffixed/u64 literals so narrow wrapping cannot diverge.
+    if vd_has_narrow_or_signed_suffix(&t, &src, lo, hi) {
+        return -1;
+    }
     mut depth: i64 = 0;
+    mut sh_at := 0;
+    mut sh_k := 0;
     mut add_at := 0;
     mut mul_at := 0;
-    for i in lo..hi {
+    mut i := lo;
+    while i < hi {
         k := kind(&t, i);
         if (k == 40) || (k == 91) { depth += 1; }
-        if (k == 41) || (k == 93) { depth -= 1; }
-        if (depth == 0) && (i > lo) {
+        else if (k == 41) || (k == 93) { depth -= 1; }
+        else if (depth == 0) && (i > lo) {
+            if ((k == 60) || (k == 62)) && (i + 1 < hi) && (kind(&t, i + 1) == k) && (t[i].end == t[i + 1].start) {
+                sh_at = i;
+                sh_k = k;
+                i += 2;
+                continue;
+            }
             if (k == 43) || (k == 45) { add_at = i; }
             if (k == 42) || (k == 47) || (k == 37) { mul_at = i; }
         }
+        i += 1;
+    }
+    if sh_k != 0 {
+        a := fold(&t, &src, &braces, lo, sh_at);
+        b := fold(&t, &src, &braces, sh_at + 2, hi);
+        if (a < 0) || (b < 0) || (b >= 62) { return -1; }
+        if sh_k == 60 {
+            if (a != 0) && (a > (LIMIT >> b.u64())) { return -1; }
+            res := a << b.u64();
+            if (res < 0) || (res >= LIMIT) { return -1; }
+            return res;
+        }
+        return a >> b.u64();
     }
     mut at := add_at;
     if at == 0 { at = mul_at; }
@@ -452,7 +540,7 @@ fn form(t: &[lexer::Token], src: &[u8], braces: &[u64], lo0: u64, hi0: u64, name
         }
         if kind(&t, lo) == 1 {
             nm := text(&t, &src, lo);
-            if (nm.len() != 0) && (nm[0] >= 65) && (nm[0] <= 90) && !is_local_in_fn(&t, &src, &braces, lo, nm) {
+            if (nm.len() != 0) && !is_local_in_fn(&t, &src, &braces, lo, nm) {
                 cv := constant(&t, &src, &braces, nm);
                 if cv >= 0 {
                     name.* = []u8();
@@ -1135,7 +1223,7 @@ fn vd_find_binding(t: &[lexer::Token], src: &[u8], braces: &[u64], at0: u64, nam
     mut cur := at0;
     if cur > t.len() { cur = t.len(); }
     // Check if `cur` itself sits inside a `fn` header (`requires`/`ensures` before `{`).
-    mut chs := vd_header_span_start(&t, &src, cur);
+    chs := vd_header_span_start(&t, &src, cur);
     mut chd: i64 = 0;
     for k in chs..cur {
         kk := kind(&t, k);
@@ -2132,6 +2220,34 @@ fn vd_is_top_binop(k: u64) -> bool {
 // Strict, recursive check whether expression `[lo0, hi0)` provably produces an unsigned integer
 // (`u8`/`u16`/`u32`/`u64`). Fails closed (`false`) on unknown calls, signed operands, floats,
 // unary negation, or mixed expressions like `0 - n` (`n: i64`) or `a[u64(0)]` (`a: &[i64]`).
+fn vd_fn_ret_unsigned(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, callee: &[u8]) -> bool {
+    if (callee.len() == 0) || is_local_in_fn(&t, &src, &braces, at, callee) {
+        return false;
+    }
+    mut f: u64 = 0;
+    mut d: i64 = 0;
+    while f + 2 < t.len() {
+        k := t[f].kind;
+        if k == 123 {
+            if (f < braces.len()) && (braces[f] > f) { f = braces[f]; continue; }
+            d += 1;
+        } else if k == 125 {
+            d -= 1;
+        } else if (d == 0) && (k == 1) && is_word(&t, &src, f, "fn") && is_word(&t, &src, f + 1, callee) && (kind(&t, f + 2) == 40) {
+            rp := matching_paren_end(&t, f + 2);
+            if (rp > f + 2) && (kind(&t, rp + 1) == 256) && is_unsigned_type_tok(&t, &src, rp + 2) {
+                nx := rp + 3;
+                if (kind(&t, nx) == 123) || (kind(&t, nx) == 59)
+                    || is_word(&t, &src, nx, "requires") || is_word(&t, &src, nx, "ensures") || is_word(&t, &src, nx, "where") {
+                    return true;
+                }
+            }
+            return false;
+        }
+        f += 1;
+    }
+    return false;
+}
 fn vd_expr_unsigned(t: &[lexer::Token], src: &[u8], braces: &[u64], lo0: u64, hi0: u64, at: u64, depth: u64) -> bool {
     if depth >= 6 { return false; }
     mut lo := lo0;
@@ -2205,6 +2321,11 @@ fn vd_expr_unsigned(t: &[lexer::Token], src: &[u8], braces: &[u64], lo0: u64, hi
         && (matching_paren_end(&t, lo + 1) == hi - 1) {
         return true;
     }
+    // 3b. Direct top-level same-file function call `callee(...)` whose declared return type is unsigned.
+    if (hi >= lo + 3) && (kind(&t, lo) == 1) && (kind(&t, lo + 1) == 40)
+        && (matching_paren_end(&t, lo + 1) == hi - 1) {
+        return vd_fn_ret_unsigned(&t, &src, &braces, at, text(&t, &src, lo));
+    }
     // 4. Top-level postfix method call at the very end: `recv.m(...)` (no top-level binop above).
     if (hi >= lo + 4) && (kind(&t, hi - 1) == 41) {
         mut op := hi - 1;
@@ -2222,6 +2343,10 @@ fn vd_expr_unsigned(t: &[lexer::Token], src: &[u8], braces: &[u64], lo0: u64, hi
                 || is_word(&t, &src, m, "u64") || is_word(&t, &src, m, "u32")
                 || is_word(&t, &src, m, "u16") || is_word(&t, &src, m, "u8")
                 || is_word(&t, &src, m, "canonical_bits") || is_word(&t, &src, m, "to_bits")) {
+                return true;
+            }
+            if (op + 1 == hi - 1) && (is_word(&t, &src, m, "wrap_u8") || is_word(&t, &src, m, "wrap_u16") || is_word(&t, &src, m, "wrap_u32"))
+                && vd_expr_is_builtin_int(&t, &src, &braces, lo, op - 2, at, 0) {
                 return true;
             }
             // Same-type scalar methods: unsigned iff receiver is unsigned.
@@ -2335,7 +2460,7 @@ fn is_signed_name(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, name:
     }
     b := vd_find_binding(&t, &src, &braces, at, name);
     if b.kind == 0 {
-        if (name[0] >= 65) && (name[0] <= 90) && (constant(&t, &src, &braces, name) >= 0) {
+        if constant(&t, &src, &braces, name) >= 0 {
             return false;
         }
         return true;
@@ -2409,13 +2534,15 @@ fn compare(t: &[lexer::Token], src: &[u8], braces: &[u64], lo0: u64, hi0: u64, n
         return false;
     }
     mut op := kind(&t, at);
-    if !negate && (op == 258) && (literal(&t, &src, hi - 1) == 0) && (at + 2 == hi) {
+    if !negate && (op == 258) && (fold(&t, &src, &braces, at + 1, hi) == 0) {
         // `a % K == 0` / `(a % K) == 0`: a divisibility fact, kept apart as "%a" / "K".
         mut mlo := lo;
         mut mhi := at;
         strip(&t, &braces, &mut mlo, &mut mhi);
-        for m in mlo..mhi {
-            if (kind(&t, m) == 37) && (m + 2 == mhi) && (literal(&t, &src, m + 1) > 0) {
+        m := vd_find_top_op(&t, mlo, mhi, 37);
+        if (m > mlo) && (m + 1 < mhi) {
+            kv := fold(&t, &src, &braces, m + 1, mhi);
+            if kv > 0 {
                 mut an := []u8();
                 mut ao: i64 = 0;
                 mut side := []Fact();
@@ -2423,7 +2550,7 @@ fn compare(t: &[lexer::Token], src: &[u8], braces: &[u64], lo0: u64, hi0: u64, n
                     mut key := []u8();
                     key.push(37);
                     key.append(an);
-                    facts.push(Fact { x: key, y: text(&t, &src, m + 1), c: 0, from: from, whole_lo: 0, whole_hi: 0 });
+                    facts.push(Fact { x: key, y: vd_decimal_bytes(kv.u64()), c: 0, from: from, whole_lo: 0, whole_hi: 0 });
                     return true;
                 }
             }
@@ -2537,6 +2664,106 @@ fn compare(t: &[lexer::Token], src: &[u8], braces: &[u64], lo0: u64, hi0: u64, n
 }
 // A condition's facts: every top-level conjunct that is a comparison; negated, every disjunct of a
 // condition made of `||` (`!(a || b)` is `!a && !b`), or the condition when it is one comparison.
+fn vd_fact_var_base(v: &[u8], seq_out: &mut bool) -> []u8 {
+    seq_out.* = false;
+    if v.len() == 0 { return []u8(); }
+    mut s := v;
+    if (s[0] == 37) || (s[0] == 33) || (s[0] == 63) || (s[0] == 94) {
+        s = s[1..];
+    }
+    if (s.len() > 5) && (s[0] == 35) && same(s[..5], "#len:") {
+        seq_out.* = true;
+        s = s[5..];
+    }
+    if (s.len() == 0) || (s[0] == 126) || same(s, "u64::MAX") { return []u8(); }
+    mut dot := s.len();
+    for i in s.len() {
+        if (s[i] == 46) || (s[i] == 91) { dot = i; break; }
+    }
+    return s[..dot].to_vec();
+}
+fn vd_expand_bool_var(t: &[lexer::Token], src: &[u8], braces: &[u64], id_tok: u64, negate: bool, facts: &mut []Fact, from: u64) {
+    nm := text(&t, &src, id_tok);
+    if (nm.len() == 0) || same(nm, "true") || same(nm, "false") { return; }
+    bd := vd_find_binding(&t, &src, &braces, from, nm);
+    if ((bd.kind != 2) && (bd.kind != 3)) || bd.crossed_closure || (bd.pos >= from) || (bd.block_o == 0) {
+        return;
+    }
+    if (bd.pos > 0) && is_word(&t, &src, bd.pos - 1, "mut") {
+        return;
+    }
+    mut rhs_lo := 0;
+    if (bd.kind == 3) && (kind(&t, bd.pos + 1) == 261) {
+        rhs_lo = bd.pos + 2;
+    } else if (bd.kind == 2) && (kind(&t, bd.pos + 1) == 58) && is_word(&t, &src, bd.pos + 2, "bool") && (kind(&t, bd.pos + 3) == 61) {
+        rhs_lo = bd.pos + 4;
+    } else {
+        return;
+    }
+    mut rhs_hi := rhs_lo;
+    mut dep: i64 = 0;
+    while rhs_hi < from {
+        rk := kind(&t, rhs_hi);
+        if (dep == 0) && (rk == 59) { break; }
+        if (rk == 40) || (rk == 91) || (rk == 123) { dep += 1; }
+        else if (rk == 41) || (rk == 93) || (rk == 125) {
+            if dep == 0 { return; }
+            dep -= 1;
+        }
+        rhs_hi += 1;
+    }
+    if (rhs_hi >= from) || (kind(&t, rhs_hi) != 59) || (rhs_hi <= rhs_lo) {
+        return;
+    }
+    // Reject RHS that contains calls (except `.len()`/`.is_empty()`/`.is_finite()`/`.is_nan()`) or `&mut`,
+    // or bare identifier (no recursion through chained bool vars).
+    mut rlo := rhs_lo;
+    mut rhi := rhs_hi;
+    strip(&t, &braces, &mut rlo, &mut rhi);
+    if (rlo >= rhi) || (rhi == rlo + 1) || ((rhi == rlo + 2) && (kind(&t, rlo) == 33)) {
+        return;
+    }
+    for k in rlo..rhi {
+        kk := kind(&t, k);
+        if (kk == 38) && (k + 1 < rhi) && is_word(&t, &src, k + 1, "mut") { return; }
+        if kk == 40 {
+            pure := (k >= rlo + 2) && (kind(&t, k - 2) == 46)
+                && (is_word(&t, &src, k - 1, "len") || is_word(&t, &src, k - 1, "is_empty") || is_word(&t, &src, k - 1, "is_finite") || is_word(&t, &src, k - 1, "is_nan"))
+                && (k + 1 < rhi) && (kind(&t, k + 1) == 41);
+            if !pure && vd_is_call_open(&t, rlo, k) { return; }
+        }
+    }
+    if writes(&t, &src, &braces, nm, rhs_hi + 1, from, false, false) {
+        return;
+    }
+    mut bfacts := []Fact();
+    condition(&t, &src, &braces, rlo, rhi, negate, &mut bfacts, rhs_hi + 1);
+    if bfacts.len() == 0 { return; }
+    // Verify every variable mentioned in bfacts was neither written nor shadowed between binding and use.
+    for fi in bfacts.len() {
+        mut ok_f := true;
+        for side in 2 {
+            v := if side == 0 { bfacts[fi].x.clone() } else { bfacts[fi].y.clone() };
+            mut is_seq := false;
+            base := vd_fact_var_base(v, &mut is_seq);
+            if base.len() != 0 {
+                if writes(&t, &src, &braces, base, rhs_hi + 1, from, is_seq, false) {
+                    ok_f = false;
+                    break;
+                }
+                b_then := vd_find_binding(&t, &src, &braces, bd.pos, base);
+                b_now := vd_find_binding(&t, &src, &braces, from, base);
+                if (b_then.kind != b_now.kind) || (b_then.pos != b_now.pos) {
+                    ok_f = false;
+                    break;
+                }
+            }
+        }
+        if ok_f {
+            facts.push(Fact { x: bfacts[fi].x.clone(), y: bfacts[fi].y.clone(), c: bfacts[fi].c, from: rhs_hi + 1, whole_lo: 0, whole_hi: 0 });
+        }
+    }
+}
 fn condition(t: &[lexer::Token], src: &[u8], braces: &[u64], lo0: u64, hi0: u64, negate: bool, facts: &mut []Fact, from: u64) {
     mut lo := lo0;
     mut hi := hi0;
@@ -2618,6 +2845,8 @@ fn condition(t: &[lexer::Token], src: &[u8], braces: &[u64], lo0: u64, hi0: u64,
                     key.append(text(&t, &src, rlo));
                     facts.push(Fact { x: key, y: []u8(), c: 0, from: from, whole_lo: 0, whole_hi: 0 });
                 }
+            } else if (b == a + 1) && (kind(&t, a) == 1) && (from > 0) && (from < t.len()) {
+                vd_expand_bool_var(&t, &src, &braces, a, negate, &mut facts, from);
             } else {
                 compare(&t, &src, &braces, start, i, negate, &mut facts, from);
             }
@@ -2648,7 +2877,7 @@ fn condition(t: &[lexer::Token], src: &[u8], braces: &[u64], lo0: u64, hi0: u64,
                             nm = nm[1..].to_vec();
                         }
                         if (nm.len() != 0) && (nm[0] != 37) && (nm[0] != 94) && (nm[0] != 126) {
-                            if writes_with(&t, &src, &braces, nm, i + 1, hi, is_seq, false, "", false) {
+                            if writes_with(&t, &src, &braces, nm, i + 1, hi, is_seq, false, "", false, false) {
                                 kill = true;
                             }
                         }
@@ -3166,7 +3395,7 @@ fn path_writes(t: &[lexer::Token], src: &[u8], root: &[u8], field: &[u8], lo: u6
 }
 // `lowers`: a clamp (`if E < v { v = E; }`) does not count, for a fact that bounds v from above.
 fn writes(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8], lo: u64, hi: u64, seq: bool, lowers: bool) -> bool {
-    return writes_with(&t, &src, &braces, name, lo, hi, seq, lowers, "", false);
+    return writes_with(&t, &src, &braces, name, lo, hi, seq, lowers, "", false, false);
 }
 // `partner`: a sequence the facts give the same length as `name`, so a swap of the two is no write.
 // `grows`: the fact bounds the sequence's length from below, which `push` only raises.
@@ -3278,7 +3507,7 @@ fn vd_half_diff_of(t: &[lexer::Token], src: &[u8], braces: &[u64], block_o: u64,
 }
 // Whether `name = mid;` or `name = mid - K;` (K >= 1) at `at` never increases `name` inside a
 // `while lo < name` or `while lo <= name` loop where `mid` was bound to a midpoint expression of `lo` and `name`.
-fn bsearch_lower_at(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, name: &[u8]) -> bool {
+fn bsearch_lower_at(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, name: &[u8], contracts: bool) -> bool {
     if (kind(&t, at + 1) != 61) || (kind(&t, at + 2) != 1) { return false; }
     mut rhs_ok := kind(&t, at + 3) == 59;
     if !rhs_ok && (kind(&t, at + 3) == 45) && (literal(&t, &src, at + 4) >= 1) && (kind(&t, at + 5) == 59) {
@@ -3291,6 +3520,7 @@ fn bsearch_lower_at(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, nam
     mut cur := at;
     mut loop_o := 0;
     mut lo_name := []u8();
+    mut loop_strict := false;
     for _ in 8 {
         o := enclosing(&t, cur);
         if (o == 0) || (o >= braces.len()) || (braces[o] == 0) { break; }
@@ -3303,6 +3533,7 @@ fn bsearch_lower_at(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, nam
             if (ghi == glo + 3) && (kind(&t, glo) == 1) && ((kind(&t, glo + 1) == 60) || (kind(&t, glo + 1) == 269)) && is_word(&t, &src, glo + 2, name) {
                 loop_o = o;
                 lo_name = text(&t, &src, glo);
+                loop_strict = kind(&t, glo + 1) == 60;
             }
             break;
         }
@@ -3379,6 +3610,24 @@ fn bsearch_lower_at(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, nam
                     if hcand.len() != 0 {
                         mut btmp := []u8();
                         if vd_half_diff_of(&t, &src, &braces, loop_o, s, hcand, lo_name, &mut btmp) && same(btmp, name) {
+                            is_mid_rhs = true;
+                        }
+                    }
+                }
+                // Form 4: `mid := callee(args...)` where callee `ensures` proves `mid <= name` (contracts enabled, exact `name = mid;`).
+                if !is_mid_rhs && contracts && (kind(&t, at + 3) == 59)
+                    && (rhi >= rlo + 3) && (kind(&t, rlo) == 1) && (kind(&t, rlo + 1) == 40) && (kind(&t, rhi - 1) == 41)
+                    && (matching_paren_end(&t, rlo + 1) == rhi - 1)
+                    && !is_signed_name(&t, &src, &braces, at, mid) {
+                    mut has_mut := false;
+                    for mk in (rlo + 2)..(rhi - 1) {
+                        if (kind(&t, mk) == 38) && (mk + 1 < rhi - 1) && is_word(&t, &src, mk + 1, "mut") { has_mut = true; break; }
+                    }
+                    if !has_mut {
+                        mut ef := []Fact();
+                        ef.push(Fact { x: lo_name.clone(), y: name.to_vec(), c: if loop_strict { -1 } else { 0 }, from: e, whole_lo: 0, whole_hi: 0 });
+                        ensures(&t, &src, &braces, text(&t, &src, rlo), rlo + 2, rhi - 1, mid, e, &mut ef);
+                        if bound(&ef, mid, name) <= 0 {
                             is_mid_rhs = true;
                         }
                     }
@@ -3645,7 +3894,7 @@ fn is_pure_scalar_method(t: &[lexer::Token], src: &[u8], i: u64) -> bool {
         || is_word(&t, &src, i, "f32") || is_word(&t, &src, i, "f64") || is_word(&t, &src, i, "canonical_bits") || is_word(&t, &src, i, "to_bits");
 }
 
-fn write_hit(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8], i: u64, lo: u64, hi: u64, seq: bool, lowers: bool, partner: &[u8], grows: bool, skip_to: &mut u64) -> bool {
+fn write_hit(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8], i: u64, lo: u64, hi: u64, seq: bool, lowers: bool, partner: &[u8], grows: bool, contracts: bool, skip_to: &mut u64) -> bool {
     skip_to.* = 0;
     n := kind(&t, i + 1);
     if (n == 261) || is_typed_binding(&t, &src, i) || binds(&t, &src, i) {
@@ -3666,7 +3915,7 @@ fn write_hit(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8], i: u64
         }
         mut elo := 0;
         mut ehi := 0;
-        if clamp_at(&t, &src, &braces, i, &mut elo, &mut ehi) || bsearch_lower_at(&t, &src, &braces, i, name) {
+        if clamp_at(&t, &src, &braces, i, &mut elo, &mut ehi) || bsearch_lower_at(&t, &src, &braces, i, name, contracts) {
             return false;
         }
     }
@@ -3722,7 +3971,7 @@ fn write_hit(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8], i: u64
                 len_keep = true;
             } else if (kind(&t, i + 3) == 40) && (is_word(&t, &src, i + 2, "swap") || is_word(&t, &src, i + 2, "reserve") || is_word(&t, &src, i + 2, "try_grow_by")) {
                 cp := matching_paren_end(&t, i + 3);
-                if (cp > i + 3) && !writes_with(&t, &src, &braces, name, i + 4, cp, seq, false, "", false) {
+                if (cp > i + 3) && !writes_with(&t, &src, &braces, name, i + 4, cp, seq, false, "", false, false) {
                     len_keep = true;
                 }
             }
@@ -3735,7 +3984,7 @@ fn write_hit(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8], i: u64
                 }
                 if i + 4 == hi {
                     cp := matching_paren_end(&t, i + 3);
-                    if (cp >= hi) && !writes_with(&t, &src, &braces, name, i + 4, cp, seq, false, "", false) {
+                    if (cp >= hi) && !writes_with(&t, &src, &braces, name, i + 4, cp, seq, false, "", false, false) {
                         return false;
                     }
                 }
@@ -3798,7 +4047,7 @@ fn is_mut_slice_or_ref_name(t: &[lexer::Token], src: &[u8], braces: &[u64], at: 
 // mutating methods on `&mut [T]`, and passing `&mut [T]`/`&mut []T` bare to a callee.
 fn elem_writes(t: &[lexer::Token], src: &[u8], braces: &[u64], seq_p: &[u8], lo: u64, hi: u64) -> bool {
     if (seq_p.len() == 0) || (lo >= hi) { return false; }
-    if writes_with(&t, &src, &braces, seq_p, lo, hi, true, false, "", false) {
+    if writes_with(&t, &src, &braces, seq_p, lo, hi, true, false, "", false, false) {
         return true;
     }
     mut dot := seq_p.len();
@@ -3945,7 +4194,7 @@ fn in_leaving_branch(t: &[lexer::Token], src: &[u8], braces: &[u64], pos: u64, l
     }
     return false;
 }
-fn writes_with_idx(t: &[lexer::Token], src: &[u8], braces: &[u64], wx: &WriteIndex, name: &[u8], lo: u64, hi: u64, seq: bool, lowers: bool, partner: &[u8], grows: bool, skip_leaving: bool) -> bool {
+fn writes_with_idx(t: &[lexer::Token], src: &[u8], braces: &[u64], wx: &WriteIndex, name: &[u8], lo: u64, hi: u64, seq: bool, lowers: bool, partner: &[u8], grows: bool, skip_leaving: bool, contracts: bool) -> bool {
     if (name.len() == 0) || (lo >= hi) {
         return false;
     }
@@ -3963,7 +4212,7 @@ fn writes_with_idx(t: &[lexer::Token], src: &[u8], braces: &[u64], wx: &WriteInd
             return true;
         }
         if (idx_p.len() != 0) && !((idx_p[0] >= 48) && (idx_p[0] <= 57)) {
-            if writes_with(&t, &src, &braces, idx_p, lo, hi, false, false, "", false) {
+            if writes_with(&t, &src, &braces, idx_p, lo, hi, false, false, "", false, false) {
                 return true;
             }
         }
@@ -3977,7 +4226,7 @@ fn writes_with_idx(t: &[lexer::Token], src: &[u8], braces: &[u64], wx: &WriteInd
         return path_writes(&t, &src, name[..dot], name[(dot + 1)..], lo, hi, seq);
     }
     if !wx.built || (lo < wx.min_lo) || (hi > wx.max_hi) {
-        return writes_with(&t, &src, &braces, name, lo, hi, seq, lowers, partner, grows);
+        return writes_with(&t, &src, &braces, name, lo, hi, seq, lowers, partner, grows, contracts);
     }
     mut l: u64 = 0;
     mut r := wx.pos.len();
@@ -4011,7 +4260,7 @@ fn writes_with_idx(t: &[lexer::Token], src: &[u8], braces: &[u64], wx: &WriteInd
             continue;
         }
         mut skip_to: u64 = 0;
-        if write_hit(&t, &src, &braces, name, i, lo, hi, seq, lowers, partner, grows, &mut skip_to) {
+        if write_hit(&t, &src, &braces, name, i, lo, hi, seq, lowers, partner, grows, contracts, &mut skip_to) {
             return true;
         }
         if skip_to > i {
@@ -4024,7 +4273,7 @@ fn writes_with_idx(t: &[lexer::Token], src: &[u8], braces: &[u64], wx: &WriteInd
     return false;
 }
 
-fn writes_with(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8], lo: u64, hi: u64, seq: bool, lowers: bool, partner: &[u8], grows: bool) -> bool {
+fn writes_with(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8], lo: u64, hi: u64, seq: bool, lowers: bool, partner: &[u8], grows: bool, contracts: bool) -> bool {
     if (name.len() == 0) || (lo >= hi) {
         return false;
     }
@@ -4042,7 +4291,7 @@ fn writes_with(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8], lo: 
             return true;
         }
         if (idx_p.len() != 0) && !((idx_p[0] >= 48) && (idx_p[0] <= 57)) {
-            if writes_with(&t, &src, &braces, idx_p, lo, hi, false, false, "", false) {
+            if writes_with(&t, &src, &braces, idx_p, lo, hi, false, false, "", false, false) {
                 return true;
             }
         }
@@ -4087,7 +4336,7 @@ fn writes_with(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8], lo: 
             }
             mut elo := 0;
             mut ehi := 0;
-            if clamp_at(&t, &src, &braces, i, &mut elo, &mut ehi) || bsearch_lower_at(&t, &src, &braces, i, name) {
+            if clamp_at(&t, &src, &braces, i, &mut elo, &mut ehi) || bsearch_lower_at(&t, &src, &braces, i, name, contracts) {
                 i += 1;
                 continue;
             }
@@ -4156,7 +4405,7 @@ fn writes_with(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8], lo: 
                     len_keep = true;
                 } else if (kind(&t, i + 3) == 40) && (is_word(&t, &src, i + 2, "swap") || is_word(&t, &src, i + 2, "reserve") || is_word(&t, &src, i + 2, "try_grow_by")) {
                     cp := matching_paren_end(&t, i + 3);
-                    if (cp > i + 3) && !writes_with(&t, &src, &braces, name, i + 4, cp, seq, false, "", false) {
+                    if (cp > i + 3) && !writes_with(&t, &src, &braces, name, i + 4, cp, seq, false, "", false, false) {
                         len_keep = true;
                     }
                 }
@@ -4170,7 +4419,7 @@ fn writes_with(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8], lo: 
                     }
                     if i + 4 == hi {
                         cp := matching_paren_end(&t, i + 3);
-                        if (cp >= hi) && !writes_with(&t, &src, &braces, name, i + 4, cp, seq, false, "", false) {
+                        if (cp >= hi) && !writes_with(&t, &src, &braces, name, i + 4, cp, seq, false, "", false, false) {
                             i += 1;
                             continue;
                         }
@@ -4234,7 +4483,7 @@ fn live_facts_at(t: &[lexer::Token], src: &[u8], braces: &[u64], block_o: u64, a
     }
     mut out := []Fact();
     empty_loops := []u64();
-    settle(&t, &src, &braces, at, &pre, &empty_loops, &mut out);
+    settle(&t, &src, &braces, at, &pre, &empty_loops, &mut out, false);
     return out;
 }
 fn assign_bounds(t: &[lexer::Token], src: &[u8], braces: &[u64], block_o: u64, s: u64, pos: u64, facts: &mut []Fact) -> bool {
@@ -4570,7 +4819,7 @@ fn binding(t: &[lexer::Token], src: &[u8], braces: &[u64], block_o: u64, s0: u64
                                         condition(&t, &src, &braces, ehs + 1, eo, false, &mut wf, eo);
                                         mut wf_live := []Fact();
                                         empty_l := []u64();
-                                        settle(&t, &src, &braces, s0, &wf, &empty_l, &mut wf_live);
+                                        settle(&t, &src, &braces, s0, &wf, &empty_l, &mut wf_live, false);
                                         wb := bound(&wf_live, an, bn);
                                         if wb < rel_b { rel_b = wb; }
                                     }
@@ -4615,7 +4864,7 @@ fn binding(t: &[lexer::Token], src: &[u8], braces: &[u64], block_o: u64, s0: u64
                         condition(&t, &src, &braces, ehs + 1, eo, false, &mut wf, eo);
                         mut wf_live := []Fact();
                         empty_l := []u64();
-                        settle(&t, &src, &braces, s0, &wf, &empty_l, &mut wf_live);
+                        settle(&t, &src, &braces, s0, &wf, &empty_l, &mut wf_live, false);
                         wb := bound(&wf_live, an, bn);
                         if wb < rel_b { rel_b = wb; }
                     }
@@ -4670,7 +4919,7 @@ fn binding(t: &[lexer::Token], src: &[u8], braces: &[u64], block_o: u64, s0: u64
                                 condition(&t, &src, &braces, ehs + 1, eo, false, &mut wf, eo);
                                 mut wf_live := []Fact();
                                 empty_l := []u64();
-                                settle(&t, &src, &braces, s0, &wf, &empty_l, &mut wf_live);
+                                settle(&t, &src, &braces, s0, &wf, &empty_l, &mut wf_live, false);
                                 wab := bound(&wf_live, an, bn);
                                 wba := bound(&wf_live, bn, an);
                                 if wab < ab { ab = wab; }
@@ -5868,6 +6117,88 @@ fn vd_for_mono_facts(t: &[lexer::Token], src: &[u8], braces: &[u64], hs: u64, o:
     }
 }
 
+// Post-loop bound for monotone counter incremented <= 1 per iteration of `for i in EXPR` / `for i in 0..EXPR`:
+// if `s` starts at 0 and `EXPR` is unwritten in the loop body (and does not underflow), `s <= EXPR` holds after the loop.
+fn vd_for_mono_post(t: &[lexer::Token], src: &[u8], braces: &[u64], outer: u64, hs: u64, o: u64, after_pos: u64, facts: &mut []Fact) {
+    if (o == 0) || (o >= braces.len()) || (braces[o] == 0) { return; }
+    close := braces[o] - 1;
+    if (hs + 3 >= o) || !is_word(&t, &src, hs, "for") || (kind(&t, hs + 1) != 1) || !is_word(&t, &src, hs + 2, "in") {
+        return;
+    }
+    iv := text(&t, &src, hs + 1);
+    inv_t := vd_find_inv_tok(&t, &src, hs + 3, o, false);
+    elo0 := hs + 3;
+    ehi0 := if inv_t != 0 { inv_t } else { o };
+    if elo0 >= ehi0 { return; }
+    // Locate optional `..` (non-inclusive `0..EXPR`).
+    mut dotdot := 0;
+    mut dep: i64 = 0;
+    for k in elo0..ehi0 {
+        kk := kind(&t, k);
+        if (kk == 40) || (kk == 91) { dep += 1; }
+        else if ((kk == 41) || (kk == 93)) && (dep > 0) { dep -= 1; }
+        else if (dep == 0) && (kk == 46) && (k + 1 < ehi0) && (kind(&t, k + 1) == 46) {
+            dotdot = k;
+            break;
+        }
+    }
+    mut hi_lo := elo0;
+    hi_hi := ehi0;
+    if dotdot != 0 {
+        if (dotdot + 2 < ehi0) && (kind(&t, dotdot + 2) == 61) { return; }
+        if fold(&t, &src, &braces, elo0, dotdot) != 0 { return; }
+        hi_lo = dotdot + 2;
+    }
+    mut hi_n := []u8();
+    mut hi_o: i64 = 0;
+    mut hside := []Fact();
+    if !form(&t, &src, &braces, hi_lo, hi_hi, &mut hi_n, &mut hi_o, &mut hside, hs) {
+        return;
+    }
+    if (hi_n.len() != 0) && is_signed_name(&t, &src, &braces, hs, hi_n) {
+        return;
+    }
+    if (hi_n.len() == 0) && (hi_o < 0) { return; }
+    // Verify `hi_n` is unwritten in loop body and, if `hi_o < 0`, non-underflow holds at loop entry.
+    if hi_n.len() != 0 {
+        mut hseq := false;
+        mut hraw := hi_n.clone();
+        if (hi_n.len() > 5) && (hi_n[0] == 35) && same(hi_n[..5], "#len:") {
+            hseq = true;
+            hraw = hi_n[5..].to_vec();
+        }
+        if writes(&t, &src, &braces, hraw, o + 1, close, hseq, false) {
+            return;
+        }
+        if hi_o < 0 {
+            live := live_facts_at(&t, &src, &braces, outer, hs, &facts);
+            if bound(&live, "", hi_n) > hi_o {
+                return;
+            }
+        }
+    }
+    mut s := outer + 1;
+    while s < hs {
+        k := kind(&t, s);
+        if k == 123 {
+            if (s < braces.len()) && (braces[s] != 0) { s = braces[s]; continue; }
+            break;
+        }
+        if ((s == outer + 1) || (kind(&t, s - 1) == 59) || (kind(&t, s - 1) == 125)) && is_word(&t, &src, s, "mut") && (kind(&t, s + 1) == 1) {
+            cn := text(&t, &src, s + 1);
+            if !same(cn, iv) && !is_signed_name(&t, &src, &braces, hs, cn) {
+                mut c0: i64 = 0;
+                if vd_find_lit_init(&t, &src, &braces, hs, cn, &mut c0) && (c0 == 0) {
+                    if vd_mono_inc_max(&t, &src, &braces, o + 1, close, cn) == 1 {
+                        facts.push(Fact { x: cn, y: hi_n.clone(), c: hi_o, from: after_pos, whole_lo: 0, whole_hi: 0 });
+                    }
+                }
+            }
+        }
+        s += 1;
+    }
+}
+
 // Single-branch `if cond { m = r; }` (no `else`) before `pos`: if `cond` implies `r - B <= c`
 // (`c <= 0`) and `m - B <= c` ALREADY held right before the `if` (verified by `vlin_entails_cert`
 // or existing facts), then `m - B <= c` still holds after the `if`.
@@ -6168,6 +6499,7 @@ fn gather(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, facts: &mut [
                 }
                 if (b < pos) && (braces[b] <= pos) {
                     push_loop(&t, &src, &braces, o, s, b, &mut facts);
+                    vd_for_mono_post(&t, &src, &braces, o, s, b, braces[b], &mut facts);
                     if contracts && !vd_loop_has_break(&t, &src, b, braces[b] - 1) {
                         fi_t := vd_find_inv_tok(&t, &src, s + 1, b, false);
                         if fi_t != 0 { vd_gather_invs(&t, &src, &braces, fi_t, b, braces[b], &mut facts); }
@@ -6628,7 +6960,7 @@ fn step_offset(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8], lo: 
     }
     return !is_signed_name(&t, &src, &braces, at, name);
 }
-fn side_killed_idx(t: &[lexer::Token], src: &[u8], braces: &[u64], wx: &WriteIndex, at: u64, f: &Fact, side: u64, facts: &[Fact], loops: &[u64]) -> bool {
+fn side_killed_idx(t: &[lexer::Token], src: &[u8], braces: &[u64], wx: &WriteIndex, at: u64, f: &Fact, side: u64, facts: &[Fact], loops: &[u64], contracts: bool) -> bool {
     mut name := f.x.clone();
     if side == 1 { name = f.y.clone(); }
     if (name.len() == 0) || (name[0] == 126) { return false; }
@@ -6649,15 +6981,15 @@ fn side_killed_idx(t: &[lexer::Token], src: &[u8], braces: &[u64], wx: &WriteInd
         partner = twin(&facts, name);
     }
     grows := side == 1;
-    if writes_with_idx(&t, &src, &braces, &wx, name, f.from, at, seq, up, partner, grows, true) {
+    if writes_with_idx(&t, &src, &braces, &wx, name, f.from, at, seq, up, partner, grows, true, contracts) {
         return true;
     }
-    if (f.whole_hi != 0) && writes_with_idx(&t, &src, &braces, &wx, name, f.whole_lo, f.whole_hi, seq, up, partner, grows, false) {
+    if (f.whole_hi != 0) && writes_with_idx(&t, &src, &braces, &wx, name, f.whole_lo, f.whole_hi, seq, up, partner, grows, false, contracts) {
         return true;
     }
     for l in loops.len() {
         o := loops[l];
-        if (o > f.from) && (o < at) && writes_with_idx(&t, &src, &braces, &wx, name, o, braces[o], seq, up, partner, grows, false) {
+        if (o > f.from) && (o < at) && writes_with_idx(&t, &src, &braces, &wx, name, o, braces[o], seq, up, partner, grows, false, contracts) {
             return true;
         }
     }
@@ -6667,13 +6999,13 @@ fn side_killed_idx(t: &[lexer::Token], src: &[u8], braces: &[u64], wx: &WriteInd
 // length's sequence, the loops between them that run again, and a `for` header's own loop body.
 // Also shifts straight-line constant steps (`x += c`) and projects transitive inequalities across
 // overwritten intermediates (`A - X <= c1`, `X - B <= c2` -> `A - B <= c1 + c2`).
-fn settle(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, facts: &[Fact], loops: &[u64], out: &mut []Fact) {
+fn settle(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, facts: &[Fact], loops: &[u64], out: &mut []Fact, contracts: bool) {
     wx := build_write_index(&t, &src, &braces, at, &facts, &loops);
     mut fail_x := []u64();
     mut fail_y := []u64();
     for f in facts.len() {
-        kx := side_killed_idx(&t, &src, &braces, &wx, at, &facts[f], 0, &facts, &loops);
-        ky := side_killed_idx(&t, &src, &braces, &wx, at, &facts[f], 1, &facts, &loops);
+        kx := side_killed_idx(&t, &src, &braces, &wx, at, &facts[f], 0, &facts, &loops, contracts);
+        ky := side_killed_idx(&t, &src, &braces, &wx, at, &facts[f], 1, &facts, &loops, contracts);
         fail_x.push(kx.u64());
         fail_y.push(ky.u64());
         if !kx && !ky {
@@ -6765,19 +7097,19 @@ fn settle(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, facts: &[Fact
                     xseq = true;
                     xnm = xnm[5..].to_vec();
                 }
-                if (t_lo < t_hi) && writes_with_idx(&t, &src, &braces, &wx, xnm, t_lo, t_hi, xseq, false, "", false, false) {
+                if (t_lo < t_hi) && writes_with_idx(&t, &src, &braces, &wx, xnm, t_lo, t_hi, xseq, false, "", false, false, false) {
                     continue;
                 }
                 mut loop_bad := false;
-                if (facts[i].whole_hi != 0) && writes_with_idx(&t, &src, &braces, &wx, xnm, facts[i].whole_lo, facts[i].whole_hi, xseq, false, "", false, false) {
+                if (facts[i].whole_hi != 0) && writes_with_idx(&t, &src, &braces, &wx, xnm, facts[i].whole_lo, facts[i].whole_hi, xseq, false, "", false, false, false) {
                     loop_bad = true;
                 }
-                if (facts[j].whole_hi != 0) && writes_with_idx(&t, &src, &braces, &wx, xnm, facts[j].whole_lo, facts[j].whole_hi, xseq, false, "", false, false) {
+                if (facts[j].whole_hi != 0) && writes_with_idx(&t, &src, &braces, &wx, xnm, facts[j].whole_lo, facts[j].whole_hi, xseq, false, "", false, false, false) {
                     loop_bad = true;
                 }
                 for l in loops.len() {
                     o := loops[l];
-                    if (o < at) && ((facts[i].from < o) || (facts[j].from < o)) && writes_with_idx(&t, &src, &braces, &wx, xnm, o, braces[o], xseq, false, "", false, false) {
+                    if (o < at) && ((facts[i].from < o) || (facts[j].from < o)) && writes_with_idx(&t, &src, &braces, &wx, xnm, o, braces[o], xseq, false, "", false, false, false) {
                         loop_bad = true;
                         break;
                     }
@@ -6786,7 +7118,7 @@ fn settle(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, facts: &[Fact
                 nc := add(facts[i].c, facts[j].c);
                 if (nc >= LIMIT) || (nc <= 0 - LIMIT) { continue; }
                 cand := Fact { x: facts[i].x.clone(), y: facts[j].y.clone(), c: nc, from: t_hi, whole_lo: 0, whole_hi: 0 };
-                if !side_killed_idx(&t, &src, &braces, &wx, at, &cand, 0, &facts, &loops) && !side_killed_idx(&t, &src, &braces, &wx, at, &cand, 1, &facts, &loops) {
+                if !side_killed_idx(&t, &src, &braces, &wx, at, &cand, 0, &facts, &loops, contracts) && !side_killed_idx(&t, &src, &braces, &wx, at, &cand, 1, &facts, &loops, contracts) {
                     out.push(cand);
                     emitted += 1;
                 }
@@ -6956,7 +7288,7 @@ fn facts_at(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, extra: &[Fa
     conjuncts(&t, &src, &braces, at, &mut raw);
     gather(&t, &src, &braces, at, &mut raw, &mut loops, want, contracts);
     mut out := []Fact();
-    settle(&t, &src, &braces, at, &raw, &loops, &mut out);
+    settle(&t, &src, &braces, at, &raw, &loops, &mut out, contracts);
     // Module constants the facts or the goal name (`const N: u64 = 8;`, `static N: u64 = 8;`).
     mut names := [][]u8();
     for i in want.len() { names.push(want[i].clone()); }
@@ -9362,14 +9694,14 @@ fn assign_rhs_kills_index(t: &[lexer::Token], src: &[u8], braces: &[u64], hi: u6
     if rhs_lo >= rhs_hi {
         return false;
     }
-    if is_dynamic_seq && (base.len() != 0) && writes_with(&t, &src, &braces, base, rhs_lo, rhs_hi, true, false, "", false) {
+    if is_dynamic_seq && (base.len() != 0) && writes_with(&t, &src, &braces, base, rhs_lo, rhs_hi, true, false, "", false, false) {
         return true;
     }
     for k in lo..hi {
         if kind(&t, k) != 1 { continue; }
         if (k > lo) && (kind(&t, k - 1) == 46) { continue; }
         nm := text(&t, &src, k);
-        if writes_with(&t, &src, &braces, nm, rhs_lo, rhs_hi, false, false, "", false) {
+        if writes_with(&t, &src, &braces, nm, rhs_lo, rhs_hi, false, false, "", false, false) {
             return true;
         }
     }
@@ -9444,7 +9776,7 @@ pub fn index_ok(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, lo: u64
             if (top_v >= 0) && (top_v < LIMIT) && (least_len(&facts, len_of(base)) > top_v) {
                 return true;
             }
-            if index_compound(&t, &src, &braces, &facts, val_at, len_of(base), lo, hi) {
+            if index_compound(&t, &src, &braces, &facts, val_at, len_of(base), lo, hi, contracts, base) {
                 return true;
             }
         }
@@ -9464,7 +9796,7 @@ pub fn index_ok(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, lo: u64
         conjuncts(&t, &src, &braces, val_at, &mut raw_f);
         gather(&t, &src, &braces, val_at, &mut raw_f, &mut loops_f, &want, contracts);
         mut out_f := []Fact();
-        settle(&t, &src, &braces, val_at, &raw_f, &loops_f, &mut out_f);
+        settle(&t, &src, &braces, val_at, &raw_f, &loops_f, &mut out_f, contracts);
         for fi in out_f.len() {
             if (out_f[fi].c <= goal) && same(out_f[fi].x, name) && same(out_f[fi].y, len_b) {
                 return true;
@@ -9562,7 +9894,10 @@ pub fn array_index_ok(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, l
                 }
             }
         }
-        if (base.len() != 0) && index_compound(&t, &src, &braces, &facts, at, len_of(base), lo, hi) {
+        if (base.len() != 0) && index_compound(&t, &src, &braces, &facts, at, len_of(base), lo, hi, contracts, base) {
+            return true;
+        }
+        if contracts && vd_call_index_lt_n(&t, &src, &braces, &facts, at, lo, hi, n, base) {
             return true;
         }
     }
@@ -9574,7 +9909,27 @@ pub fn array_index_ok(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, l
     }
     return false;
 }
-fn index_compound(t: &[lexer::Token], src: &[u8], braces: &[u64], facts: &[Fact], at: u64, blen: []u8, lo0: u64, hi0: u64) -> bool {
+fn vd_call_index_lt_n(t: &[lexer::Token], src: &[u8], braces: &[u64], facts: &[Fact], at: u64, lo0: u64, hi0: u64, n: u64, base: &[u8]) -> bool {
+    mut lo := lo0;
+    mut hi := hi0;
+    strip(&t, &braces, &mut lo, &mut hi);
+    if (hi < lo + 3) || (kind(&t, lo) != 1) || (kind(&t, lo + 1) != 40) || (kind(&t, hi - 1) != 41) {
+        return false;
+    }
+    if matching_paren_end(&t, lo + 1) != hi - 1 { return false; }
+    for k in (lo + 2)..(hi - 1) {
+        if (kind(&t, k) == 38) && (k + 1 < hi - 1) && is_word(&t, &src, k + 1, "mut") { return false; }
+    }
+    if (base.len() != 0) && writes(&t, &src, &braces, base, lo, hi, true, false) { return false; }
+    mut ef := []Fact();
+    for fi in facts.len() {
+        ef.push(Fact { x: facts[fi].x.clone(), y: facts[fi].y.clone(), c: facts[fi].c, from: facts[fi].from, whole_lo: 0, whole_hi: 0 });
+    }
+    ensures(&t, &src, &braces, text(&t, &src, lo), lo + 2, hi - 1, "__idx_val", at, &mut ef);
+    ub := bound(&ef, "__idx_val", "");
+    return (ub >= 0) && (ub < n.i64());
+}
+fn index_compound(t: &[lexer::Token], src: &[u8], braces: &[u64], facts: &[Fact], at: u64, blen: []u8, lo0: u64, hi0: u64, contracts: bool, base: &[u8]) -> bool {
     mut lo := lo0;
     mut hi := hi0;
     strip(&t, &braces, &mut lo, &mut hi);
@@ -9669,6 +10024,22 @@ fn index_compound(t: &[lexer::Token], src: &[u8], braces: &[u64], facts: &[Fact]
             if form(&t, &src, &braces, a1, a2, &mut rn, &mut ro, &mut rs, at) && (ro >= 0) && !is_signed_name(&t, &src, &braces, at, rn) {
                 if bound(&facts, rn, blen) <= add(-1, 0 - ro) { return true; }
             }
+        }
+    }
+    // Direct callee `ensures`: `v[f(args...)]` where `f` ensures `result < v.len()`.
+    if contracts && (hi >= lo + 3) && (kind(&t, lo) == 1) && (kind(&t, lo + 1) == 40) && (kind(&t, hi - 1) == 41)
+        && (matching_paren_end(&t, lo + 1) == hi - 1) {
+        mut has_mut := false;
+        for k in (lo + 2)..(hi - 1) {
+            if (kind(&t, k) == 38) && (k + 1 < hi - 1) && is_word(&t, &src, k + 1, "mut") { has_mut = true; break; }
+        }
+        if !has_mut && ((base.len() == 0) || !writes(&t, &src, &braces, base, lo, hi, true, false)) {
+            mut ef := []Fact();
+            for fi in facts.len() {
+                ef.push(Fact { x: facts[fi].x.clone(), y: facts[fi].y.clone(), c: facts[fi].c, from: facts[fi].from, whole_lo: 0, whole_hi: 0 });
+            }
+            ensures(&t, &src, &braces, text(&t, &src, lo), lo + 2, hi - 1, "__idx_val", at, &mut ef);
+            if bound(&ef, "__idx_val", blen) <= -1 { return true; }
         }
     }
     return false;
@@ -9787,6 +10158,133 @@ pub fn fixed_ok(n: u64, lit: u64, lanes: u64) -> bool {
 // The largest value of [lo, hi), or -1: sums, differences, products and divisions or remainders
 // by literals of terms and literals, each term bounded above by the facts. Unsigned and checked: a
 // difference that ran is at most its left side.
+// Strict check that `[lo0, hi0)` is a built-in integer expression (never a user struct that could
+// define a fake `.wrap_u8()` or `.u64()` method).
+fn vd_expr_is_builtin_int(t: &[lexer::Token], src: &[u8], braces: &[u64], lo0: u64, hi0: u64, at: u64, depth: u64) -> bool {
+    if depth >= 6 { return false; }
+    mut lo := lo0;
+    mut hi := hi0;
+    strip(&t, &braces, &mut lo, &mut hi);
+    if lo >= hi { return false; }
+    if (kind(&t, lo) == 45) && (lo + 1 < hi) {
+        return vd_expr_is_builtin_int(&t, &src, &braces, lo + 1, hi, at, depth + 1);
+    }
+    if hi == lo + 1 {
+        if (kind(&t, lo) == 2) || (kind(&t, lo) == 6) { return true; }
+        if kind(&t, lo) == 1 {
+            nm := text(&t, &src, lo);
+            if same(nm, "true") || same(nm, "false") { return false; }
+            bd := vd_find_binding(&t, &src, &braces, at, nm);
+            if bd.kind == 0 {
+                return constant(&t, &src, &braces, nm) >= 0;
+            }
+            if (bd.kind == 1) || (bd.kind == 2) || ((bd.kind == 5) && (kind(&t, bd.pos + 1) == 58)) {
+                mut tyi := bd.pos + 2;
+                if kind(&t, tyi) == 38 { tyi += 1; }
+                if (kind(&t, tyi) == 1) && !is_word(&t, &src, tyi, "mut") && is_word(&t, &src, tyi + 1, "mut") { tyi += 1; }
+                if is_word(&t, &src, tyi, "mut") { tyi += 1; }
+                mut bs: u64 = 0; mut sg := false;
+                return int_type_tok(&t, &src, tyi, &mut bs, &mut sg);
+            }
+            if bd.kind == 7 {
+                j := vd_impl_target_tok(&t, bd.extra, bd.fn_tok);
+                mut bs: u64 = 0; mut sg := false;
+                return int_type_tok(&t, &src, j, &mut bs, &mut sg);
+            }
+            if bd.kind == 4 {
+                return vd_for_iter_unsigned(&t, &src, &braces, &bd);
+            }
+            if (bd.kind == 3) && (kind(&t, bd.pos + 1) == 261) {
+                rlo := bd.pos + 2;
+                mut rhi := rlo;
+                mut rd: i64 = 0;
+                while rhi < at {
+                    rk := kind(&t, rhi);
+                    if (rd == 0) && (rk == 59) { break; }
+                    if (rk == 40) || (rk == 91) || (rk == 123) { rd += 1; }
+                    else if (rk == 41) || (rk == 93) || (rk == 125) {
+                        if rd == 0 { return false; }
+                        rd -= 1;
+                    }
+                    rhi += 1;
+                }
+                if (rhi < at) && (kind(&t, rhi) == 59) {
+                    return vd_expr_is_builtin_int(&t, &src, &braces, rlo, rhi, bd.pos, depth + 1);
+                }
+            }
+            return false;
+        }
+        return false;
+    }
+    if (hi == lo + 2) && (kind(&t, lo) == 2) && (kind(&t, lo + 1) == 1) && (t[lo].end == t[lo + 1].start) {
+        mut bs: u64 = 0; mut sg := false;
+        return int_type_tok(&t, &src, lo + 1, &mut bs, &mut sg);
+    }
+    // Check top-level binary integer operator.
+    mut d: i64 = 0;
+    mut split := 0;
+    mut split_w: u64 = 1;
+    mut i := lo;
+    while i < hi {
+        k := kind(&t, i);
+        if (k == 40) || (k == 91) || (k == 123) { d += 1; }
+        else if (k == 41) || (k == 93) || (k == 125) {
+            if d == 0 { return false; }
+            d -= 1;
+        } else if (d == 0) && (i > lo) {
+            if ((k == 60) || (k == 62)) && (i + 1 < hi) && (kind(&t, i + 1) == k) && (t[i].end == t[i + 1].start) {
+                split = i; split_w = 2; i += 2; continue;
+            }
+            if (k == 43) || (k == 45) || (k == 42) || (k == 47) || (k == 37) || (k == 38) || (k == 124) || (k == 94) {
+                if !((k == 38) && ((kind(&t, i + 1) == 38) || (kind(&t, i - 1) == 38)))
+                    && !((k == 124) && ((kind(&t, i + 1) == 124) || (kind(&t, i - 1) == 124))) {
+                    split = i; split_w = 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    if split != 0 {
+        return vd_expr_is_builtin_int(&t, &src, &braces, lo, split, at, depth + 1)
+            && vd_expr_is_builtin_int(&t, &src, &braces, split + split_w, hi, at, depth + 1);
+    }
+    // Field path `r.f`: check resolved field type is a built-in integer.
+    mut fnm := []u8();
+    mut foff: i64 = 0;
+    mut fside := []Fact();
+    if form(&t, &src, &braces, lo, hi, &mut fnm, &mut foff, &mut fside, at) && (foff == 0) && (fnm.len() != 0) {
+        if (fnm.len() > 5) && (fnm[0] == 35) && same(fnm[..5], "#len:") {
+            // `x.len()`: built-in sequence length unless `x` is a struct with user `.len()`.
+            rty := vd_strip_ref_prefix(vd_resolve_path_type(&t, &src, &braces, at, fnm[5..]));
+            return (rty.len() != 0) && ((rty[0] == 91) || same(rty, "string") || same(rty, "str"));
+        }
+        mut has_dot := false;
+        for j in fnm.len() { if fnm[j] == 46 { has_dot = true; break; } }
+        if has_dot {
+            fb := vd_strip_ref_prefix(vd_resolve_path_type(&t, &src, &braces, at, fnm));
+            mut bs: u64 = 0; mut sg := false;
+            return int_type_bytes(fb, &mut bs, &mut sg);
+        }
+    }
+    // Method call on a built-in integer receiver (`x.u64()`, `x.wrap_u8()`, `x.min(y)`, ...).
+    mut mn := []u8();
+    mut a1 := 0; mut a2 := 0; mut b1 := 0; mut b2 := 0;
+    dot := vd_split_method(&t, &src, &braces, lo, hi, &mut mn, &mut a1, &mut a2, &mut b1, &mut b2);
+    if dot != 0 {
+        if (a1 == a2) && (b1 == 0) && (same(mn, "u8") || same(mn, "u16") || same(mn, "u32") || same(mn, "u64")
+            || same(mn, "i8") || same(mn, "i16") || same(mn, "i32") || same(mn, "i64")
+            || same(mn, "wrap_u8") || same(mn, "wrap_u16") || same(mn, "wrap_u32") || same(mn, "wrap_u64")
+            || same(mn, "wrap_i8") || same(mn, "wrap_i16") || same(mn, "wrap_i32") || same(mn, "wrap_i64")) {
+            return vd_expr_is_builtin_int(&t, &src, &braces, lo, dot, at, depth + 1);
+        }
+        if same(mn, "min") || same(mn, "max") || same(mn, "clamp")
+            || same(mn, "wrap_add") || same(mn, "wrap_sub") || same(mn, "wrap_mul")
+            || same(mn, "saturating_add") || same(mn, "saturating_sub") {
+            return vd_expr_is_builtin_int(&t, &src, &braces, lo, dot, at, depth + 1);
+        }
+    }
+    return false;
+}
 fn top(t: &[lexer::Token], src: &[u8], braces: &[u64], facts: &[Fact], lo0: u64, hi0: u64) -> i64 {
     mut lo := lo0;
     mut hi := hi0;
@@ -9809,22 +10307,25 @@ fn top(t: &[lexer::Token], src: &[u8], braces: &[u64], facts: &[Fact], lo0: u64,
         }
     }
     if and_at != 0 {
-        // `a & m`: at most m and at most a.
-        m := literal(&t, &src, and_at + 1);
-        a := top(&t, &src, &braces, &facts, lo, and_at);
-        if (m >= 0) && (and_at + 2 == hi) {
-            if (a >= 0) && (a < m) { return a; }
-            return m;
-        }
+        // `a & b`: at most b and at most a (symmetric; handles literals, consts, and folded masks).
+        mut a := top(&t, &src, &braces, &facts, lo, and_at);
+        if a < 0 { a = fold(&t, &src, &braces, lo, and_at); }
+        mut b := top(&t, &src, &braces, &facts, and_at + 1, hi);
+        if b < 0 { b = fold(&t, &src, &braces, and_at + 1, hi); }
+        if (a >= 0) && (b >= 0) { return if a < b { a } else { b }; }
+        if b >= 0 { return b; }
         return a;
     }
     if add_at != 0 {
+        // Pure constant fold first (e.g. `(1 << 8) - 1` = 255).
+        fv := fold(&t, &src, &braces, lo, hi);
+        if fv >= 0 { return fv; }
         a := top(&t, &src, &braces, &facts, lo, add_at);
         if kind(&t, add_at) == 45 {
             mut rn := []u8();
             mut ro: i64 = 0;
             mut rside := []Fact();
-            rhs_nonneg := ((add_at + 2 == hi) && (literal(&t, &src, add_at + 1) >= 0))
+            rhs_nonneg := (fold(&t, &src, &braces, add_at + 1, hi) >= 0)
                 || (form(&t, &src, &braces, add_at + 1, hi, &mut rn, &mut ro, &mut rside, add_at) && (ro >= 0) && !is_signed_name(&t, &src, &braces, add_at, rn));
             if rhs_nonneg {
                 return a;
@@ -9844,8 +10345,8 @@ fn top(t: &[lexer::Token], src: &[u8], braces: &[u64], facts: &[Fact], lo0: u64,
             if (b != 0) && (a > LIMIT / b) { return -1; }
             return a * b;
         }
-        k := literal(&t, &src, mul_at + 1);
-        if (k <= 0) || (mul_at + 2 != hi) { return -1; }
+        k := fold(&t, &src, &braces, mul_at + 1, hi);
+        if k <= 0 { return -1; }
         if op == 47 {
             if a < 0 { return -1; }
             return a / k;
@@ -9862,6 +10363,11 @@ fn top(t: &[lexer::Token], src: &[u8], braces: &[u64], facts: &[Fact], lo0: u64,
             if a >= 0 { return (a.u64() >> sh.u64()).i64(); }
         }
     }
+    shl_at := vd_find_top_op(&t, lo, hi, 271);
+    if shl_at != 0 {
+        fv := fold(&t, &src, &braces, lo, hi);
+        if fv >= 0 { return fv; }
+    }
     mut tm := []u8();
     mut ta1 := 0;
     mut ta2 := 0;
@@ -9869,6 +10375,27 @@ fn top(t: &[lexer::Token], src: &[u8], braces: &[u64], facts: &[Fact], lo0: u64,
     mut tb2 := 0;
     tdot := vd_split_method(&t, &src, &braces, lo, hi, &mut tm, &mut ta1, &mut ta2, &mut tb1, &mut tb2);
     if tdot != 0 {
+        if (ta1 == ta2) && (tb1 == 0) {
+            // Zero-arg wrapping narrowing on a built-in integer always yields a bounded unsigned value.
+            if (same(tm, "wrap_u8") || same(tm, "wrap_u16") || same(tm, "wrap_u32"))
+                && vd_expr_is_builtin_int(&t, &src, &braces, lo, tdot, lo, 0) {
+                if same(tm, "wrap_u8") { return 255; }
+                if same(tm, "wrap_u16") { return 65535; }
+                return 4294967295;
+            }
+            // Zero-arg checked/widening unsigned conversion on a built-in integer preserves upper bound.
+            if (same(tm, "u64") || same(tm, "u32") || same(tm, "u16") || same(tm, "u8"))
+                && vd_expr_is_builtin_int(&t, &src, &braces, lo, tdot, lo, 0)
+                && vd_expr_unsigned(&t, &src, &braces, lo, tdot, lo, 0) {
+                mut wmax: i64 = -1;
+                if same(tm, "u8") { wmax = 255; }
+                else if same(tm, "u16") { wmax = 65535; }
+                else if same(tm, "u32") { wmax = 4294967295; }
+                rb := top(&t, &src, &braces, &facts, lo, tdot);
+                if (rb >= 0) && ((wmax < 0) || (rb < wmax)) { return rb; }
+                return wmax;
+            }
+        }
         if same(tm, "clamp") && (tb1 != 0) {
             mut l1 := []u8();
             mut o1: i64 = 0;
@@ -10130,11 +10657,11 @@ pub fn arith_ok(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, op: u64
             mut khi := rhi;
             if b < 0 { tlo = rlo; thi = rhi; klo = llo; khi = lhi; }
             strip(&t, &braces, &mut klo, &mut khi);
-            k := literal(&t, &src, klo);
+            k := fold(&t, &src, &braces, klo, khi);
             mut tn := []u8();
             mut to: i64 = 0;
             mut side := []Fact();
-            if (khi == klo + 1) && (k > 0) && form(&t, &src, &braces, tlo, thi, &mut tn, &mut to, &mut side, at) && (tn.len() != 0) {
+            if (k > 0) && form(&t, &src, &braces, tlo, thi, &mut tn, &mut to, &mut side, at) && (tn.len() != 0) {
                 for f in facts.len() {
                     for s in 2 {
                         mut u := facts[f].x.clone();
@@ -10338,17 +10865,20 @@ pub fn terms_ok(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, x: &[u8
         }
     }
     mut sname := []u8();
-    if same(xn, "__rhs_val") || same(xn, "__lit_val") {
+    if same(xn, "__rhs_val") || same(xn, "__lit_val") || same(xn, "__ret_val") {
         sname = xn.clone();
-    } else if same(yn, "__rhs_val") || same(yn, "__lit_val") {
+    } else if same(yn, "__rhs_val") || same(yn, "__lit_val") || same(yn, "__ret_val") {
         sname = yn.clone();
     }
     if (sname.len() != 0) && !real && (at > 0) && (at < t.len()) {
         prev_k := kind(&t, at - 1);
         is_compound_site := same(sname, "__rhs_val")
             && ((prev_k == 262) || (prev_k == 263) || (prev_k == 265) || (prev_k == 266) || (prev_k == 277) || (prev_k == 280));
+        valid_ret := same(sname, "__ret_val")
+            && ((prev_k == 123) || (prev_k == 59) || (prev_k == 125) || (prev_k == 257) || is_word(&t, &src, at - 1, "return"));
         valid_site := (same(sname, "__rhs_val") && (prev_k == 61))
-            || (same(sname, "__lit_val") && (prev_k == 58));
+            || (same(sname, "__lit_val") && (prev_k == 58))
+            || valid_ret;
         if is_compound_site && (at >= 2) {
             mut tlo := at - 2;
             while (tlo >= 2) && (kind(&t, tlo) == 1) && (kind(&t, tlo - 1) == 46) && (kind(&t, tlo - 2) == 1) {
@@ -10450,10 +10980,60 @@ pub fn terms_ok(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, x: &[u8
                 mut side := []Fact();
                 if form(&t, &src, &braces, rlo, rhi, &mut nm, &mut off, &mut side, at)
                     && !is_signed_name(&t, &src, &braces, at, nm) {
-                    facts.push(Fact { x: sname.clone(), y: nm.clone(), c: off, from: at, whole_lo: 0, whole_hi: 0 });
-                    facts.push(Fact { x: nm.clone(), y: sname.clone(), c: 0 - off, from: at, whole_lo: 0, whole_hi: 0 });
+                    // For `__ret_val`, check no-underflow explicitly (`nm >= -off` when `off < 0`)
+                    // so `--overflow=wrap` cannot violate `ensures`.
+                    sub_ok := (off >= 0) || (nm.len() == 0) || !valid_ret || (bound(&facts, "", nm) <= off);
+                    if sub_ok {
+                        facts.push(Fact { x: sname.clone(), y: nm.clone(), c: off, from: at, whole_lo: 0, whole_hi: 0 });
+                        facts.push(Fact { x: nm.clone(), y: sname.clone(), c: 0 - off, from: at, whole_lo: 0, whole_hi: 0 });
+                    }
                 } else {
-                    b_and := vd_find_top_op(&t, rlo, rhi, 38);
+                    mut synth_done := false;
+                    // `a + (b - a) / c` (`c >= 2`) or `a + ((b - a) >> k)` (`1 <= k < 64`).
+                    b_add := vd_find_top_op(&t, rlo, rhi, 43);
+                    if b_add != 0 {
+                        mut an := []u8();
+                        mut ao: i64 = 0;
+                        mut as0 := []Fact();
+                        if form(&t, &src, &braces, rlo, b_add, &mut an, &mut ao, &mut as0, at) && (ao == 0) && (an.len() != 0) && !is_signed_name(&t, &src, &braces, at, an) {
+                            mut mlo := b_add + 1;
+                            mut mhi := rhi;
+                            strip(&t, &braces, &mut mlo, &mut mhi);
+                            md := vd_find_top_op(&t, mlo, mhi, 47);
+                            ms := if md != 0 { 0 } else { vd_find_top_op(&t, mlo, mhi, 272) };
+                            mop := if md != 0 { md } else { ms };
+                            if mop != 0 {
+                                rhs_m := if md != 0 { mop + 1 } else { mop + 2 };
+                                kv := fold(&t, &src, &braces, rhs_m, mhi);
+                                c_ok := if md != 0 { kv >= 2 } else { (kv >= 1) && (kv < 64) };
+                                if c_ok {
+                                    mut dlo := mlo;
+                                    mut dhi := mop;
+                                    strip(&t, &braces, &mut dlo, &mut dhi);
+                                    msub := vd_find_top_op(&t, dlo, dhi, 45);
+                                    if msub != 0 {
+                                        mut bn := []u8(); mut bo: i64 = 0; mut bs0 := []Fact();
+                                        mut an2 := []u8(); mut ao2: i64 = 0; mut as2 := []Fact();
+                                        if form(&t, &src, &braces, dlo, msub, &mut bn, &mut bo, &mut bs0, at)
+                                            && form(&t, &src, &braces, msub + 1, dhi, &mut an2, &mut ao2, &mut as2, at)
+                                            && (bo == 0) && (ao2 == 0) && (bn.len() != 0) && same(an2, an) && !is_signed_name(&t, &src, &braces, at, bn) {
+                                            ab := bound(&facts, an, bn);
+                                            if ab <= -1 {
+                                                facts.push(Fact { x: an.clone(), y: sname.clone(), c: 0, from: at, whole_lo: 0, whole_hi: 0 });
+                                                facts.push(Fact { x: sname.clone(), y: bn, c: -1, from: at, whole_lo: 0, whole_hi: 0 });
+                                                synth_done = true;
+                                            } else if ab <= 0 {
+                                                facts.push(Fact { x: an.clone(), y: sname.clone(), c: 0, from: at, whole_lo: 0, whole_hi: 0 });
+                                                facts.push(Fact { x: sname.clone(), y: bn, c: 0, from: at, whole_lo: 0, whole_hi: 0 });
+                                                synth_done = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    b_and := if synth_done { 0 } else { vd_find_top_op(&t, rlo, rhi, 38) };
                     if b_and != 0 {
                         mut rn := []u8();
                         mut ro: i64 = 0;
@@ -10467,95 +11047,144 @@ pub fn terms_ok(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, x: &[u8
                         if form(&t, &src, &braces, rlo, b_and, &mut ln, &mut lo_o, &mut ls, at) && (lo_o >= 0) && !is_signed_name(&t, &src, &braces, at, ln) {
                             facts.push(Fact { x: sname.clone(), y: ln, c: lo_o, from: at, whole_lo: 0, whole_hi: 0 });
                         }
-                    } else {
-                        b_rem := vd_find_top_op(&t, rlo, rhi, 37);
-                        if b_rem != 0 {
-                            mut dn := []u8();
-                            mut do_o: i64 = 0;
-                            mut ds := []Fact();
-                            if form(&t, &src, &braces, b_rem + 1, rhi, &mut dn, &mut do_o, &mut ds, at) && (do_o >= 0) && !is_signed_name(&t, &src, &braces, at, dn) {
-                                pos_div := ((dn.len() == 0) && (do_o > 0)) || (bound(&facts, "", dn) <= add(do_o, -1));
-                                if pos_div {
-                                    facts.push(Fact { x: sname.clone(), y: dn, c: add(do_o, -1), from: at, whole_lo: 0, whole_hi: 0 });
-                                }
+                        synth_done = true;
+                    }
+                    b_rem := if synth_done { 0 } else { vd_find_top_op(&t, rlo, rhi, 37) };
+                    if b_rem != 0 {
+                        mut dn := []u8();
+                        mut do_o: i64 = 0;
+                        mut ds := []Fact();
+                        if form(&t, &src, &braces, b_rem + 1, rhi, &mut dn, &mut do_o, &mut ds, at) && (do_o >= 0) && !is_signed_name(&t, &src, &braces, at, dn) {
+                            pos_div := ((dn.len() == 0) && (do_o > 0)) || (bound(&facts, "", dn) <= add(do_o, -1));
+                            if pos_div {
+                                facts.push(Fact { x: sname.clone(), y: dn, c: add(do_o, -1), from: at, whole_lo: 0, whole_hi: 0 });
                             }
-                        } else {
-                            b_div := vd_find_top_op(&t, rlo, rhi, 47);
-                            if b_div != 0 {
-                                dval := fold(&t, &src, &braces, b_div + 1, rhi);
-                                if dval >= 1 {
-                                    mut ln := []u8();
-                                    mut lo_o: i64 = 0;
-                                    mut ls := []Fact();
-                                    if form(&t, &src, &braces, rlo, b_div, &mut ln, &mut lo_o, &mut ls, at) && (lo_o >= 0) && !is_signed_name(&t, &src, &braces, at, ln) {
-                                        facts.push(Fact { x: sname.clone(), y: ln.clone(), c: lo_o, from: at, whole_lo: 0, whole_hi: 0 });
-                                        ub := bound(&facts, ln, "");
-                                        if (ub >= 0) && (ub < LIMIT) {
-                                            tot := add(ub, lo_o);
-                                            if (tot >= 0) && (tot < LIMIT) {
-                                                facts.push(Fact { x: sname.clone(), y: []u8(), c: tot / dval, from: at, whole_lo: 0, whole_hi: 0 });
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                b_shr := vd_find_top_op(&t, rlo, rhi, 272);
-                                if b_shr != 0 {
-                                    sval := fold(&t, &src, &braces, b_shr + 1, rhi);
-                                    if (sval >= 0) && (sval < 64) {
-                                        mut ln := []u8();
-                                        mut lo_o: i64 = 0;
-                                        mut ls := []Fact();
-                                        if form(&t, &src, &braces, rlo, b_shr, &mut ln, &mut lo_o, &mut ls, at) && (lo_o >= 0) && !is_signed_name(&t, &src, &braces, at, ln) {
-                                            facts.push(Fact { x: sname.clone(), y: ln.clone(), c: lo_o, from: at, whole_lo: 0, whole_hi: 0 });
-                                            ub := bound(&facts, ln, "");
-                                            if (ub >= 0) && (ub < LIMIT) {
-                                                tot := add(ub, lo_o);
-                                                if (tot >= 0) && (tot < LIMIT) {
-                                                    facts.push(Fact { x: sname.clone(), y: []u8(), c: (tot.u64() >> sval.u64()).i64(), from: at, whole_lo: 0, whole_hi: 0 });
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    mut bm := []u8();
-                                    mut ba1 := 0;
-                                    mut ba2 := 0;
-                                    mut bb1 := 0;
-                                    mut bb2 := 0;
-                                    bdot := vd_split_method(&t, &src, &braces, rlo, rhi, &mut bm, &mut ba1, &mut ba2, &mut bb1, &mut bb2);
-                                    if bdot != 0 {
-                                        if same(bm, "min") && (bb1 == 0) {
-                                            mut rn := []u8();
-                                            mut ro: i64 = 0;
-                                            mut rs := []Fact();
-                                            if form(&t, &src, &braces, ba1, ba2, &mut rn, &mut ro, &mut rs, at) && (ro >= 0) && !is_signed_name(&t, &src, &braces, at, rn) {
-                                                facts.push(Fact { x: sname.clone(), y: rn, c: ro, from: at, whole_lo: 0, whole_hi: 0 });
-                                            }
-                                            mut ln := []u8();
-                                            mut lo_o: i64 = 0;
-                                            mut ls := []Fact();
-                                            if form(&t, &src, &braces, rlo, bdot, &mut ln, &mut lo_o, &mut ls, at) && (lo_o >= 0) && !is_signed_name(&t, &src, &braces, at, ln) {
-                                                facts.push(Fact { x: sname.clone(), y: ln, c: lo_o, from: at, whole_lo: 0, whole_hi: 0 });
-                                            }
-                                        } else if same(bm, "clamp") && (bb1 != 0) {
-                                            mut l1 := []u8();
-                                            mut o1: i64 = 0;
-                                            mut s1 := []Fact();
-                                            mut l2 := []u8();
-                                            mut o2: i64 = 0;
-                                            mut s2 := []Fact();
-                                            if form(&t, &src, &braces, ba1, ba2, &mut l1, &mut o1, &mut s1, at)
-                                                && form(&t, &src, &braces, bb1, bb2, &mut l2, &mut o2, &mut s2, at)
-                                                && !is_signed_name(&t, &src, &braces, at, l1) && !is_signed_name(&t, &src, &braces, at, l2)
-                                                && (bound(&facts, l1, l2) <= add(o2, 0 - o1)) {
-                                                facts.push(Fact { x: l1, y: sname.clone(), c: 0 - o1, from: at, whole_lo: 0, whole_hi: 0 });
-                                                facts.push(Fact { x: sname.clone(), y: l2, c: o2, from: at, whole_lo: 0, whole_hi: 0 });
-                                            }
-                                        }
+                        }
+                        mut ln := []u8();
+                        mut lo_o: i64 = 0;
+                        mut ls := []Fact();
+                        if form(&t, &src, &braces, rlo, b_rem, &mut ln, &mut lo_o, &mut ls, at) && (lo_o >= 0) && !is_signed_name(&t, &src, &braces, at, ln) {
+                            facts.push(Fact { x: sname.clone(), y: ln, c: lo_o, from: at, whole_lo: 0, whole_hi: 0 });
+                        }
+                        synth_done = true;
+                    }
+                    b_div := if synth_done { 0 } else { vd_find_top_op(&t, rlo, rhi, 47) };
+                    if b_div != 0 {
+                        dval := fold(&t, &src, &braces, b_div + 1, rhi);
+                        if dval >= 1 {
+                            mut ln := []u8();
+                            mut lo_o: i64 = 0;
+                            mut ls := []Fact();
+                            if form(&t, &src, &braces, rlo, b_div, &mut ln, &mut lo_o, &mut ls, at) && (lo_o >= 0) && !is_signed_name(&t, &src, &braces, at, ln) {
+                                strict_pos := (dval >= 2) && (lo_o == 0) && (ln.len() != 0) && (bound(&facts, "", ln) <= -1);
+                                facts.push(Fact { x: sname.clone(), y: ln.clone(), c: if strict_pos { -1 } else { lo_o }, from: at, whole_lo: 0, whole_hi: 0 });
+                                ub := bound(&facts, ln, "");
+                                if (ub >= 0) && (ub < LIMIT) {
+                                    tot := add(ub, lo_o);
+                                    if (tot >= 0) && (tot < LIMIT) {
+                                        facts.push(Fact { x: sname.clone(), y: []u8(), c: tot / dval, from: at, whole_lo: 0, whole_hi: 0 });
                                     }
                                 }
                             }
+                        }
+                        synth_done = true;
+                    }
+                    b_shr := if synth_done { 0 } else { vd_find_top_op(&t, rlo, rhi, 272) };
+                    if b_shr != 0 {
+                        sval := fold(&t, &src, &braces, b_shr + 2, rhi);
+                        if (sval >= 0) && (sval < 64) {
+                            mut ln := []u8();
+                            mut lo_o: i64 = 0;
+                            mut ls := []Fact();
+                            if form(&t, &src, &braces, rlo, b_shr, &mut ln, &mut lo_o, &mut ls, at) && (lo_o >= 0) && !is_signed_name(&t, &src, &braces, at, ln) {
+                                strict_pos := (sval >= 1) && (lo_o == 0) && (ln.len() != 0) && (bound(&facts, "", ln) <= -1);
+                                facts.push(Fact { x: sname.clone(), y: ln.clone(), c: if strict_pos { -1 } else { lo_o }, from: at, whole_lo: 0, whole_hi: 0 });
+                                ub := bound(&facts, ln, "");
+                                if (ub >= 0) && (ub < LIMIT) {
+                                    tot := add(ub, lo_o);
+                                    if (tot >= 0) && (tot < LIMIT) {
+                                        facts.push(Fact { x: sname.clone(), y: []u8(), c: (tot.u64() >> sval.u64()).i64(), from: at, whole_lo: 0, whole_hi: 0 });
+                                    }
+                                }
+                            }
+                        }
+                        synth_done = true;
+                    }
+                    b_sub := if synth_done { 0 } else { vd_find_top_op(&t, rlo, rhi, 45) };
+                    if b_sub != 0 {
+                        mut ln := []u8(); mut lo_o: i64 = 0; mut ls := []Fact();
+                        mut rn := []u8(); mut ro: i64 = 0; mut rs := []Fact();
+                        if form(&t, &src, &braces, rlo, b_sub, &mut ln, &mut lo_o, &mut ls, at)
+                            && form(&t, &src, &braces, b_sub + 1, rhi, &mut rn, &mut ro, &mut rs, at)
+                            && (lo_o == 0) && (ro == 0) && !is_signed_name(&t, &src, &braces, at, ln) && !is_signed_name(&t, &src, &braces, at, rn) {
+                            if bound(&facts, rn, ln) <= 0 {
+                                strict_s := (rn.len() != 0) && (bound(&facts, "", rn) <= -1);
+                                facts.push(Fact { x: sname.clone(), y: ln, c: if strict_s { -1 } else { 0 }, from: at, whole_lo: 0, whole_hi: 0 });
+                                synth_done = true;
+                            }
+                        }
+                    }
+                    if !synth_done {
+                        mut bm := []u8();
+                        mut ba1 := 0;
+                        mut ba2 := 0;
+                        mut bb1 := 0;
+                        mut bb2 := 0;
+                        bdot := vd_split_method(&t, &src, &braces, rlo, rhi, &mut bm, &mut ba1, &mut ba2, &mut bb1, &mut bb2);
+                        if bdot != 0 {
+                            if same(bm, "min") && (bb1 == 0) {
+                                mut rn := []u8();
+                                mut ro: i64 = 0;
+                                mut rs := []Fact();
+                                if form(&t, &src, &braces, ba1, ba2, &mut rn, &mut ro, &mut rs, at) && (ro >= 0) && !is_signed_name(&t, &src, &braces, at, rn) {
+                                    facts.push(Fact { x: sname.clone(), y: rn, c: ro, from: at, whole_lo: 0, whole_hi: 0 });
+                                }
+                                mut ln := []u8();
+                                mut lo_o: i64 = 0;
+                                mut ls := []Fact();
+                                if form(&t, &src, &braces, rlo, bdot, &mut ln, &mut lo_o, &mut ls, at) && (lo_o >= 0) && !is_signed_name(&t, &src, &braces, at, ln) {
+                                    facts.push(Fact { x: sname.clone(), y: ln, c: lo_o, from: at, whole_lo: 0, whole_hi: 0 });
+                                }
+                            } else if same(bm, "max") && (bb1 == 0) {
+                                mut rn := []u8();
+                                mut ro: i64 = 0;
+                                mut rs := []Fact();
+                                if form(&t, &src, &braces, ba1, ba2, &mut rn, &mut ro, &mut rs, at) && (ro >= 0) && !is_signed_name(&t, &src, &braces, at, rn) {
+                                    facts.push(Fact { x: rn, y: sname.clone(), c: 0 - ro, from: at, whole_lo: 0, whole_hi: 0 });
+                                }
+                                mut ln := []u8();
+                                mut lo_o: i64 = 0;
+                                mut ls := []Fact();
+                                if form(&t, &src, &braces, rlo, bdot, &mut ln, &mut lo_o, &mut ls, at) && (lo_o >= 0) && !is_signed_name(&t, &src, &braces, at, ln) {
+                                    facts.push(Fact { x: ln, y: sname.clone(), c: 0 - lo_o, from: at, whole_lo: 0, whole_hi: 0 });
+                                }
+                            } else if same(bm, "saturating_sub") && (bb1 == 0) {
+                                mut ln := []u8();
+                                mut lo_o: i64 = 0;
+                                mut ls := []Fact();
+                                if form(&t, &src, &braces, rlo, bdot, &mut ln, &mut lo_o, &mut ls, at) && (lo_o == 0) && (ln.len() != 0) && !is_signed_name(&t, &src, &braces, at, ln) {
+                                    kv := fold(&t, &src, &braces, ba1, ba2);
+                                    strict_ss := (kv >= 1) && (bound(&facts, "", ln) <= -1);
+                                    facts.push(Fact { x: sname.clone(), y: ln, c: if strict_ss { -1 } else { 0 }, from: at, whole_lo: 0, whole_hi: 0 });
+                                }
+                            } else if same(bm, "clamp") && (bb1 != 0) {
+                                mut l1 := []u8();
+                                mut o1: i64 = 0;
+                                mut s1 := []Fact();
+                                mut l2 := []u8();
+                                mut o2: i64 = 0;
+                                mut s2 := []Fact();
+                                if form(&t, &src, &braces, ba1, ba2, &mut l1, &mut o1, &mut s1, at)
+                                    && form(&t, &src, &braces, bb1, bb2, &mut l2, &mut o2, &mut s2, at)
+                                    && !is_signed_name(&t, &src, &braces, at, l1) && !is_signed_name(&t, &src, &braces, at, l2)
+                                    && (bound(&facts, l1, l2) <= add(o2, 0 - o1)) {
+                                    facts.push(Fact { x: l1, y: sname.clone(), c: 0 - o1, from: at, whole_lo: 0, whole_hi: 0 });
+                                    facts.push(Fact { x: sname.clone(), y: l2, c: o2, from: at, whole_lo: 0, whole_hi: 0 });
+                                }
+                            }
+                        } else if contracts && (rhi >= rlo + 3) && (kind(&t, rlo) == 1) && (kind(&t, rlo + 1) == 40) && (kind(&t, rhi - 1) == 41)
+                            && (matching_paren_end(&t, rlo + 1) == rhi - 1) {
+                            ensures(&t, &src, &braces, text(&t, &src, rlo), rlo + 2, rhi - 1, sname, at, &mut facts);
                         }
                     }
                 }
