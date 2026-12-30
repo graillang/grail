@@ -1,5 +1,19 @@
 ## Unreleased
 
+- **Memory-safety fix, stored borrows, lifetime outlives, & composition regularity (Review `01a2c8cb` fixes):**
+  - **P0 generic coercion memory-safety fix (`compiler/native.grl`):**
+    - Applied `adopt_value` + `require_type` on generic struct literal fields (inferred & explicit type args, `@for` fields, defaults, struct update syntax) and generic enum variant payloads as soon as type parameters resolve, closing a safe-code arbitrary read/write hole where `&[N]T`/`&mut [N]T`/`&[]T`/`&mut []T` pointers were stored without fat-slice header coercion.
+    - Fixed `array_to_slice` formal slice kind preservation and temporary loan transfer, `&[N]u8 -> &[u8]` generic inference, and `adopt_value`/`box_borrow` peeling `&Box<...>` without mutating local `&Box<T>` slots in place; enabled elided lifetimes on explicit generic struct/variant constructor args (`W<u64> { ... }`).
+  - **Stored borrows & lifetime outlives bounds (`compiler/native.grl`, `compiler/explain.grl`, `tools/interface-test.mjs`):**
+    - Supported copying shared stored borrows (`&a str`, `&a [T]`, `&a T`) out of `&self` (`fn get(&self) -> &a str`), per-projection elided `&str` returns from `&'self P<a>` without introducing Rust #25860 global implied bounds, and matching `&Enum<a>` / `&Struct<a>` holding stored borrows; kept `&a mut T`/`&a mut [T]` non-Copy, bounded `&mut` field reborrows to the outer reference lifetime, and enforced `&mut` referent lifetime invariance.
+    - Added lifetime outlives bounds (`<a, b: a>`, `<a, b, c: a + b>`, `<b: a, a>`, `<b: static>`, and `impl`-level bounds) with directional transitive checking inside bodies and at call sites, bumping `.iface` format to **v32** for cross-module enforcement.
+  - **Composition regularity & `W0009` (`compiler/native.grl`, `compiler/explain.grl`, `tools/test-cli.mjs`):**
+    - Added `while Pat := expr && cond` (and chained `&& Pat2 := expr2` / `&& cond`) with proper drop/cleanup on guard failure, `$linear`/E6202 enforcement, and `$no_panic` guard fact propagation.
+    - Enabled generic `T: debug::Debug` formatting in f-strings and `dbg()` across `T`, `&T`, `&&T`, `T?`, `[]T`, `&[T]`, `E!T`, and generic containers while keeping unbounded `T` rejected.
+    - Fixed `Box::new(|...| ...)` generic closure inference (`compose(Box::new(|x: u64| x + 1), ...)`) and preserved `CLOSURE_BOXED` in `widen_to_fnmut_formal` while keeping unboxed closures rejected with `write Box::new(...)`.
+    - Added warning `W0009` (with secondary label at the outer `mut`, `--diagnostics-json` `related` entry, and `grail explain W0009`) when an inner-scope `name := expr` shadows an enclosing `mut` variable (0 warnings across the compiler).
+  - Added 47 positive and adversarial regression tests (`c8cb-*`) to `tests/native-cases.json`, cross-module `.iface` v32 and `W0009` tests to `tools/test-cli.mjs`, and updated `docs/reference.md`.
+
 - **Language-design regularity & prover spelling invariance (Review `01a2c849` fixes):**
   - **Prover & validator spelling invariance (`compiler/native.grl`, `compiler/validate.grl`):**
     - Unified integer literal parsing (`0x`/`0b`/`0o`, `_` separators, integer suffixes) with decimal canonicalization, non-shadowed module `const` resolution, and checked constant folding (`(1 << 8) - 1`) symmetrically across prover and validator.

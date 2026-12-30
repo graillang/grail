@@ -386,7 +386,10 @@ fn main() {
   (rejected on `extern "C"` declarations), or accept `&mut T` to mutate the caller's place.
 - **Shadowing:** Rebinding an existing name with `:=` or `name: T = ...` is allowed both in the same
   block and in inner blocks, and may change type or mutability. Shadowing hides refinement facts
-  about the outer binding for the duration of the inner scope.
+  about the outer binding for the duration of the inner scope. An immutable short declaration
+  (`name := expr`) in an inner block, loop, or branch that shadows an active enclosing `mut`
+  variable emits `warning[W0009]` pointing at both declarations (write `name = expr` to update the
+  outer variable, or use an explicit `: T =` annotation / `_name` if shadowing is intentional).
 
 ### Module-Level Bindings (`const`, `static`)
 
@@ -579,7 +582,7 @@ Supported pattern forms (nestable to arbitrary depth, including owned payloads):
 
 ### Loops, Labels, `defer`, and `errdefer`
 
-- `while cond [invariant pred ...] { ... }` and `while Pattern := expr { ... }`.
+- `while cond [invariant pred ...] { ... }` and `while Pattern := expr [&& guard ...] { ... }` (supports chained `&& cond` and `&& Pat2 := expr2` guards matching `if`, dropping bound payloads cleanly when a guard fails).
 - `loop [invariant pred ...] { ... }` — infinite loop expression; `break value;` exits with `value`.
 - `for ... [invariant pred ...] { ... }` loops (contextual `invariant` clauses are checked on loop entry, before each `continue`, and on the loop backedge; retained after loop exit when preserved on all `break` paths; variables named `invariant` remain valid):
   - `for i in n` (iterates `0..n` with `i < n` proved as a refinement fact),
@@ -752,7 +755,7 @@ fn main() {
   by-value `self` method calls). A closure capturing `$linear` or must-handle `E!T` values is
   `FnOnce` when its body consumes them on every path; it may be invoked directly, passed to
   `task_scope` (and forwarded across `task_scope` into `sc.spawn`), or passed to a direct `FnOnce`
-  parameter proven by interprocedural consumption analysis (recorded in `.iface` v31) to consume its
+  parameter proven by interprocedural consumption analysis (recorded in `.iface` v32) to consume its
   parameter on every path (including `thread::spawn`, `Threads::spawn`, `thread::scope`, and
   `pool::spawn`). Uninvoked drops, `Box<FnOnce>`, and callees that may drop an `FnOnce` uncalled
   remain rejected with `E6202` / `E6200`.
@@ -880,6 +883,16 @@ fn main() {
 
 - **User lifetimes have no tick:** declare them as lowercase identifiers in `<a, b>` and apply them
   as `&a T`, `&a mut T`, `&a [T]`, or `&a str`. Write `&a mut T`, never `&mut a T`.
+- **Lifetime outlives bounds:** Functions, methods, and `impl` blocks accept directional outlives
+  bounds `<a, b: a>`, multi-bounds `<a, b, c: a + b>`, forward references `<b: a, a>`, and
+  `<b: static>`. When `b: a` holds, a shared borrow `&b T` (or `&b str` / `&b [T]`) may be
+  returned or stored where `&a T` is expected (`&mut` referents remain invariant), and callers
+  enforce `b: a` both within a module and across module boundaries via `.iface` v32.
+- **Stored-borrow projections:** Reading a shared stored borrow (`&a T`, `&a str`, `&a [T]`) from
+  `&self` (e.g. `fn get(&self) -> &a str { self.s }` or elided `-> &str`) or matching `&Enum<a>`
+  copies the shared borrow with its stored lifetime `a` (shortening to `&'self` when elided),
+  while `&a mut T` / `&a mut [T]` fields stay non-Copy and cannot be yielded through `&self` or
+  outlive `&mut self` without consuming `self`.
 - **Elision:** Lifetimes may be omitted when a function has a single input reference or a `&self` /
   `&mut self` receiver; the output reference inherits that lifetime. Name lifetimes explicitly when
   disambiguating multiple input references or when a struct/enum stores a borrow.
@@ -1171,7 +1184,7 @@ fn main() {
 ### Checked Effects
 
 Effects are always part of the published interface. The compiler computes the effect facts of every
-declared function and records them in `.iface` files (format 31) beside the declaration, with an
+declared function and records them in `.iface` files (format 32) beside the declaration, with an
 explicit status (`computed`, `assumed`, `template`, `interface-method`, or `unknown`). A caller's
 published facts therefore cannot silently change when a callee's body changes: changing an exported
 function's computed effect changes the interface surface and invalidates dependents. `grail check
@@ -1856,7 +1869,7 @@ shapes = ["Circle", "area"]
 | `grail debug lines\|info BINARY` | Inspect emitted DWARF line rows or `.debug_info`. |
 | `grail profile [--rate N] [--callers] [--out FILE] [--compare BASELINE] -- PROG` | Sampling profiler (Linux x86-64); `--out` saves a report and `--compare` prints per-function sample deltas from one. |
 | `grail cache prune\|gc\|clear\|warm` | Manage the compiler build cache. |
-| `grail iface dump\|roundtrip\|diff FILE` | Inspect, round-trip or compare compiled `.iface` files (format 31). |
+| `grail iface dump\|roundtrip\|diff FILE` | Inspect, round-trip or compare compiled `.iface` files (format 32). |
 | `grail sim FILE [--steps N] [--traces M] [--seed S]` | Native state-machine simulator for model files with `$action`/`$invariant`/`$witness` annotations (outside core grammar). |
 | `grail verify --lean [--veil] FILE [-o OUT.lean]` | Export state-machine model to Lean 4 / Veil. |
 | `grail new\|add\|remove\|update\|fetch\|tree` | Create projects and manage dependencies (`--offline` forbids network access on `add`, `update`, `fetch`). |
