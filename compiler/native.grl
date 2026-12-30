@@ -69909,7 +69909,8 @@ fn infer_type(c: &mut C, formal: u64, actual: u64, map: &mut []u64) {
         ik := ty_kind(&mut c, inner);
         fm := ty_mode(&mut c, formal);
         am := ty_mode(&mut c, actual);
-        if (ik == 3) || ((ik == 4) && (fm == 0)) || (ik == 5) {
+        u8_arr := (ik == 32) && !is_str(&mut c, formal) && (array_elem(&mut c, inner) == int_type(&mut c, 8, 0));
+        if (ik == 3) || ((ik == 4) && (fm == 0)) || (ik == 5) || u8_arr {
             if (fm != 0) && (am == 0) {
                 fail(&mut c, "generic slice mode mismatch");
             }
@@ -72363,7 +72364,22 @@ fn array_to_slice(c: &mut C, v: Val, formal: u64) -> Val {
         fail(&mut c, "a mutable slice of an array needs `&mut`");
     }
     x := deref(&mut c, v);
-    return array_view(&mut c, x.t, x.ty, mode);
+    if (c.raw == 0) && slot_in_packed(&mut c, x.t) && (member_align(&mut c, elem) > 1) {
+        diag_help(&mut c, "copy the array field into a local first before slicing it");
+        fail(&mut c, "cannot take a slice of an array field in a `$packed` struct because it may be unaligned");
+    }
+    mut args := two(x.t, imm(&mut c, 0));
+    args.push(imm(&mut c, array_len(&mut c, x.ty)));
+    args.push(imm(&mut c, array_elem_bytes(&mut c, elem)));
+    slot := view_into(&mut c, "rt_aslice_into_ok", args);
+    vty := if fk == 27 {
+        intern_full(&mut c, 27, elem, mode, []u64())
+    } else {
+        intern_full(&mut c, 5, 0, mode, []u64())
+    };
+    own(&mut c, slot, vty);
+    slice_bind_ref(&mut c, slot, v.t, x.t, mode);
+    return val(slot, vty);
 }
 // `.len()`, `.copy()`, `.copy_from(&s)` on an array.
 fn array_method(c: &mut C, xt: u64, xty: u64, input: u64, inty: u64, name: &[u8]) -> Val {
@@ -72665,12 +72681,7 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
                         }
                     }
                     infer_union_member(&mut c, ft, v.ty, &mut map);
-                    mut resolved := 1;
-                    for mi in map.len() {
-                        if map[mi] == NO_TYPE {
-                            resolved = 0;
-                        }
-                    }
+                    resolved := (!mentions_unbound(&mut c, ft, &map)).u64();
                     if resolved != 0 {
                         expected_f := bind_types(&mut c, ft, &map);
                         v = adopt_value(&mut c, v, astart, aend, expected_f);
@@ -72685,6 +72696,23 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
                     infer_type(&mut c, ft, v.ty, &mut map);
                     if resolved != 0 {
                         require_type(&mut c, v.ty, bind_types(&mut c, ft, &map));
+                    } else if !mentions_unbound(&mut c, ft, &map) {
+                        expected_f := bind_types(&mut c, ft, &map);
+                        v = adopt_value(&mut c, v, astart, aend, expected_f);
+                        require_type(&mut c, v.ty, expected_f);
+                    } else {
+                        deferred.push(sources.len());
+                        deferred.push(astart);
+                        deferred.push(aend);
+                        deferred.push(c.lit_start);
+                        deferred.push(c.lit_end);
+                        deferred.push(c.lit_value);
+                        deferred.push(c.lit_negative);
+                        deferred.push(c.flit_start);
+                        deferred.push(c.flit_end);
+                        deferred.push(c.flit_tok);
+                        deferred.push(c.flit_neg);
+                        deferred.push(v.ty);
                     }
                     c.pos = saved_p;
                     held := move_value(&mut c, v);
@@ -72766,13 +72794,7 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
             check_field_access(&mut c, d, k, field_at, "set");
             field := field_ty(&mut c, d, k);
             mut context := NO_TYPE;
-            mut known := 1;
-            for i in map.len() {
-                if map[i] == NO_TYPE {
-                    known = 0;
-                }
-            }
-            if known != 0 {
+            if !mentions_unbound(&mut c, field, &map) {
                 context = bind_types(&mut c, field, &map);
             }
             mut v := val(0, 0);
@@ -72807,12 +72829,7 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
                 }
             }
             infer_union_member(&mut c, ft, v.ty, &mut map);
-            mut resolved := 1;
-            for i in map.len() {
-                if map[i] == NO_TYPE {
-                    resolved = 0;
-                }
-            }
+            resolved := (!mentions_unbound(&mut c, ft, &map)).u64();
             mut delay := 0;
             if (resolved == 0)
                 && is_union(&mut c, ft)
@@ -72847,6 +72864,23 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
                 infer_type(&mut c, ft, v.ty, &mut map);
                 if resolved != 0 {
                     require_type(&mut c, v.ty, bind_types(&mut c, ft, &map));
+                } else if !mentions_unbound(&mut c, ft, &map) {
+                    expected := bind_types(&mut c, ft, &map);
+                    v = adopt_value(&mut c, v, astart, aend, expected);
+                    require_type(&mut c, v.ty, expected);
+                } else {
+                    deferred.push(sources.len());
+                    deferred.push(astart);
+                    deferred.push(aend);
+                    deferred.push(c.lit_start);
+                    deferred.push(c.lit_end);
+                    deferred.push(c.lit_value);
+                    deferred.push(c.lit_negative);
+                    deferred.push(c.flit_start);
+                    deferred.push(c.flit_end);
+                    deferred.push(c.flit_tok);
+                    deferred.push(c.flit_neg);
+                    deferred.push(v.ty);
                 }
                 c.pos = saved_p;
             }
@@ -73144,12 +73178,7 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
                 }
             }
             infer_union_member(&mut c, ft, v.ty, &mut map);
-            mut resolved := 1;
-            for i in map.len() {
-                if map[i] == NO_TYPE {
-                    resolved = 0;
-                }
-            }
+            resolved := (!mentions_unbound(&mut c, ft, &map)).u64();
             if resolved != 0 {
                 expected_ft := bind_types(&mut c, ft, &map);
                 v = adopt_value(&mut c, v, dlo, dflt_end, expected_ft);
@@ -73162,6 +73191,23 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
             infer_type(&mut c, ft, v.ty, &mut map);
             if resolved != 0 {
                 require_type(&mut c, v.ty, bind_types(&mut c, ft, &map));
+            } else if !mentions_unbound(&mut c, ft, &map) {
+                expected_ft := bind_types(&mut c, ft, &map);
+                v = adopt_value(&mut c, v, dlo, dflt_end, expected_ft);
+                require_type(&mut c, v.ty, expected_ft);
+            } else {
+                deferred.push(sources.len());
+                deferred.push(dlo);
+                deferred.push(dflt_end);
+                deferred.push(c.lit_start);
+                deferred.push(c.lit_end);
+                deferred.push(c.lit_value);
+                deferred.push(c.lit_negative);
+                deferred.push(c.flit_start);
+                deferred.push(c.flit_end);
+                deferred.push(c.flit_tok);
+                deferred.push(c.flit_neg);
+                deferred.push(v.ty);
             }
             held := move_value(&mut c, v);
             seen.push(k);
@@ -73211,9 +73257,11 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
         expected := field_type(&mut c, ty, k);
         slot := sources[index];
         actual := deferred[base + 11];
+        saved_def_p := types::replace(&mut c.pos, start);
         v := adopt_value(&mut c, val(slot, actual), start, end, expected);
         newslot := v.t;
         require_type(&mut c, v.ty, expected);
+        c.pos = saved_def_p;
         if c.decls[d].c_layout == 0 {
             fterm := pv_span_term(&mut c, start, end);
             lit_terms[index] = fterm.clone();
@@ -73473,6 +73521,7 @@ fn variant(c: &mut C, d: u64, name: &[u8], explicit: u64) -> Val {
         mut etys := []u64();
         mut estarts := []u64();
         mut eends := []u64();
+        mut eadopted := []u64();
         for ei in elem_expected.len() {
             if ei != 0 {
                 expect(&mut c, ",");
@@ -73482,13 +73531,7 @@ fn variant(c: &mut C, d: u64, name: &[u8], explicit: u64) -> Val {
             }
             eexp := elem_expected[ei];
             mut ectx := NO_TYPE;
-            mut eknown := 1;
-            for mi in map.len() {
-                if map[mi] == NO_TYPE {
-                    eknown = 0;
-                }
-            }
-            if eknown != 0 {
+            if !mentions_unbound(&mut c, eexp, &map) {
                 ectx = bind_types(&mut c, eexp, &map);
             } else if concrete_type(&mut c, eexp) {
                 ectx = eexp;
@@ -73497,24 +73540,25 @@ fn variant(c: &mut C, d: u64, name: &[u8], explicit: u64) -> Val {
             mut ev := expr_expected(&mut c, 0, ectx);
             eend := c.pos;
             infer_union_member(&mut c, eexp, ev.ty, &mut map);
+            mut did_adopt: u64 = 0;
             if ectx != NO_TYPE {
                 ev = adopt_value(&mut c, ev, estart, eend, ectx);
+                did_adopt = 1;
             }
+            saved_ip := types::replace(&mut c.pos, estart);
             infer_type(&mut c, eexp, ev.ty, &mut map);
-            mut now_known := 1;
-            for mi in map.len() {
-                if map[mi] == NO_TYPE {
-                    now_known = 0;
-                }
-            }
-            if (ectx == NO_TYPE) && (now_known != 0) {
+            if (did_adopt == 0) && !mentions_unbound(&mut c, eexp, &map) {
                 etarget := bind_types(&mut c, eexp, &map);
                 ev = adopt_value(&mut c, ev, estart, eend, etarget);
+                did_adopt = 1;
             }
-            eslots.push(ev.t);
-            etys.push(ev.ty);
+            c.pos = saved_ip;
+            held_ev := move_value(&mut c, ev);
+            eslots.push(held_ev.t);
+            etys.push(held_ev.ty);
             estarts.push(estart);
             eends.push(eend);
+            eadopted.push(did_adopt);
         }
         eat(&mut c, ",");
         if !eat(&mut c, ")") {
@@ -73533,6 +73577,11 @@ fn variant(c: &mut C, d: u64, name: &[u8], explicit: u64) -> Val {
                 etarget := bind_types(&mut c, elem_expected[ei], &map);
                 saved_vp := c.pos;
                 c.pos = estarts[ei];
+                if eadopted[ei] == 0 {
+                    ev := adopt_value(&mut c, val(eslots[ei], etys[ei]), estarts[ei], eends[ei], etarget);
+                    eslots[ei] = ev.t;
+                    etys[ei] = ev.ty;
+                }
                 require_type(&mut c, etys[ei], etarget);
                 c.pos = saved_vp;
                 fty = etarget;
@@ -73569,52 +73618,34 @@ fn variant(c: &mut C, d: u64, name: &[u8], explicit: u64) -> Val {
         has = 1;
         expected := field_ty(&mut c, d, k);
         mut context := NO_TYPE;
-        mut known := 1;
-        for i in map.len() {
-            if map[i] == NO_TYPE {
-                known = 0;
-            }
-        }
-        if known != 0 {
+        if !mentions_unbound(&mut c, expected, &map) {
             context = bind_types(&mut c, expected, &map);
         }
         start := c.pos;
         mut v := expr_expected(&mut c, 0, context);
         end := c.pos;
         infer_union_member(&mut c, expected, v.ty, &mut map);
-        mut resolved := 1;
-        for i in map.len() {
-            if map[i] == NO_TYPE {
-                resolved = 0;
-            }
-        }
+        mut resolved := (!mentions_unbound(&mut c, expected, &map)).u64();
         if resolved != 0 {
             target := bind_types(&mut c, expected, &map);
             v = adopt_value(&mut c, v, start, end, target);
         }
+        saved_ip := types::replace(&mut c.pos, start);
         infer_type(&mut c, expected, v.ty, &mut map);
-        if resolved == 0 {
+        if (resolved == 0) && !mentions_unbound(&mut c, expected, &map) {
             resolved = 1;
-            for i in map.len() {
-                if map[i] == NO_TYPE {
-                    resolved = 0;
-                }
-            }
-            if resolved != 0 {
-                target := bind_types(&mut c, expected, &map);
-                v = adopt_value(&mut c, v, start, end, target);
-            }
+            target := bind_types(&mut c, expected, &map);
+            v = adopt_value(&mut c, v, start, end, target);
         }
         if resolved != 0 {
             target := bind_types(&mut c, expected, &map);
-            saved_vp := c.pos;
-            c.pos = start;
             require_type(&mut c, v.ty, target);
-            c.pos = saved_vp;
         }
-        payload = v.t;
-        source = place_of(&mut c, v.t);
-        move_out(&mut c, v);
+        c.pos = saved_ip;
+        held_v := move_value(&mut c, v);
+        payload = held_v.t;
+        source = place_of(&mut c, held_v.t);
+        move_out(&mut c, held_v);
         expect(&mut c, ")");
     }
     if has == 0 {
@@ -85836,10 +85867,23 @@ fn adopt_value(c: &mut C, initial: Val, start: u64, end: u64, expected: u64) -> 
             }
         }
         if (ty_kind(&mut c, expected) == 5) || (ty_kind(&mut c, expected) == 27) {
-            // Only coerce existing references (&T[], &[N]T, &string, &u8[]) to views/slices here.
+            // Peel any outer `&Box<...>` layers before coercing the referent to a view/slice.
+            if (ty_kind(&mut c, v.ty) == 7) && (ty_kind(&mut c, ty_arg(&mut c, v.ty)) == 38)
+                && ((ty_mode(&mut c, expected) == 0) || (ty_mode(&mut c, v.ty) != 0)) {
+                mut bvt := v.t;
+                mut bvty := v.ty;
+                emode := ty_mode(&mut c, expected);
+                while (ty_kind(&mut c, bvty) == 7) && (ty_kind(&mut c, ty_arg(&mut c, bvty)) == 38) {
+                    nbv := box_borrow(&mut c, val(bvt, bvty), emode);
+                    bvt = nbv.t;
+                    bvty = nbv.ty;
+                }
+                v = val(bvt, bvty);
+            }
+            // Only coerce existing references (&T[], &[N]T, &string, &u8[]) and byte views (&[u8] -> &[u8] slice) here.
             // Owned byte/text values stay owned until a call site coerces them, so if/match/block
             // arms passed to a &[u8] parameter do not turn into borrowed arm values.
-            if ty_kind(&mut c, v.ty) == 7 {
+            if (ty_kind(&mut c, v.ty) == 7) || ((ty_kind(&mut c, expected) == 27) && (ty_kind(&mut c, v.ty) == 5) && !is_str(&mut c, v.ty)) {
                 old_ty := v.ty;
                 v = coerce_view(&mut c, v, expected);
                 if v.ty != old_ty {
@@ -85910,42 +85954,22 @@ fn adopt_value(c: &mut C, initial: Val, start: u64, end: u64, expected: u64) -> 
                     hops += 1;
                 }
                 if depth_ok {
-                    extra_hop := (!framed(&mut c, want) && direct(&mut c, want)).u64();
-                    c.mir_cov += 1;
-                    get(&mut c, v.t, "%rax");
+                    mut bvt := v.t;
+                    mut bvty := v.ty;
+                    emode := ty_mode(&mut c, expected);
                     for _ in hops {
-                        o(&mut c, "movq (%rax),%rax\n");
+                        nbv := box_borrow(&mut c, val(bvt, bvty), emode);
+                        bvt = nbv.t;
+                        bvty = nbv.ty;
                     }
-                    if extra_hop != 0 {
-                        o(&mut c, "movq (%rax),%rax\n");
-                    }
-                    o(&mut c, "movq %rax,");
-                    stack_slot(&mut c, v.t);
-                    c.out.push(10);
-                    c.mir_cov -= 1;
-                    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-                        mir_bridge::emit_ptr_deref_chain(&mut c.mb, v.t, v.t, hops + extra_hop, 0);
-                    }
-                    return val(v.t, expected);
+                    return val(bvt, expected);
                 }
             }
             if reference_as_fnmut(&mut c, v.t, v.ty, expected) != 0 {
                 return val(v.t, expected);
             }
         }
-        if (ty_kind(&mut c, v.ty) == 7) && ((ty_kind(&mut c, expected) == 5) || (ty_kind(&mut c, expected) == 27))
-            && (ty_kind(&mut c, ty_arg(&mut c, v.ty)) == 38)
-            && ((ty_mode(&mut c, expected) == 0) || (ty_mode(&mut c, v.ty) != 0)) {
-            mut bvt := v.t;
-            mut bvty := v.ty;
-            emode := ty_mode(&mut c, expected);
-            while (ty_kind(&mut c, bvty) == 7) && (ty_kind(&mut c, ty_arg(&mut c, bvty)) == 38) {
-                nbv := box_borrow(&mut c, val(bvt, bvty), emode);
-                bvt = nbv.t;
-                bvty = nbv.ty;
-            }
-            v = val(bvt, bvty);
-        }
+
     }
     v = hint_use(&mut c, v, start, end, expected);
     if (c.none_start == start) && (c.none_end == end) && is_option_storage(&mut c, expected) {
@@ -90549,8 +90573,7 @@ fn box_borrow(c: &mut C, value: Val, write: u64) -> Val {
     inner := ty_arg(&mut c, bx.ty);
     mut slot := 0;
     if framed(&mut c, inner) || !direct(&mut c, inner) {
-        get(&mut c, bx.t, "%rax");
-        slot = save(&mut c);
+        slot = mir_word_copy(&mut c, bx.t, reference_type(&mut c, inner, write));
     } else {
         slot = word_reference(&mut c, bx.t, inner);
     }
@@ -103510,7 +103533,9 @@ fn primary_operand_slow(c: &mut C, expected: u64, k: u64) -> Val {
                 }
             }
             if d != 0 {
+                old_lt := types::replace(&mut c.local_type, 1);
                 ty := nominal_type(&mut c, d - 1);
+                c.local_type = old_lt;
                 if eat(&mut c, "::") {
                     name := ident(&mut c);
                     owner := private_module(".inherent_", d - 1);
@@ -103600,7 +103625,9 @@ fn primary_operand_slow(c: &mut C, expected: u64, k: u64) -> Val {
         if is(&mut c, "<") {
             d := find_decl(&mut c, qmod, second);
             if d != 0 {
+                old_lt := types::replace(&mut c.local_type, 1);
                 ty := nominal_type(&mut c, d - 1);
+                c.local_type = old_lt;
                 if eat(&mut c, "::") {
                     name := ident(&mut c);
                     owner := private_module(".inherent_", d - 1);
