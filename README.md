@@ -61,7 +61,7 @@ Full methodology, instruction counts, and tables are in
 
 ```grl
 fn main() {
-    mut data := u8[10, 20, 30];
+    mut data := []u8[10, 20, 30];
     data.push(40);
     println(f"{data[1]}");
     println(f"{data.pop().expect("data is not empty")}");

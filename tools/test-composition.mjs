@@ -824,8 +824,7 @@ fn main() {
     const generic = readFileSync(join(root, 'tests/loans/cursor_generic.grl'), 'utf8');
     add(T, 'cursor_generic_index', generic, { stdout: '1 2 8' });
     add(T, 'cursor_generic_expr', generic.replace('kids[index]', 'kids[index + 0]'), {
-      expect: 'refused', diagMatch: 'E0008', diagLine: 6,
-      reason: 'loop-carried child reborrow outside the direct named-index step',
+      stdout: '1 2 8',
     });
     const backedges = native.filter(c => c.name.startsWith('backedge-attack-'));
     if (backedges.length < 31) throw Error('missing backedge controls');
