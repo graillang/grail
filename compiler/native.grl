@@ -1447,6 +1447,7 @@ struct C {
     move_at: []u64,
     move_file: []u64,
     origins: []Origin,
+    lazy_field_loans: []u64,
     scope_end: u64,
     // Per-body index for `last_name` (one linear pass per function body `[ln_start, ln_end)`).
     ln_file: u64,
@@ -8982,6 +8983,17 @@ fn caps_walk(c: &mut C, ty: u64, trail: &mut []u64) -> []u64 {
         }
         trail.pop() ?? panic("trail is not empty");
     }
+    if k == 44 {
+        sargs := type_args(&mut c, ty);
+        for i in sargs.len() {
+            if sargs[i] != NO_TYPE {
+                inner := caps_walk(&mut c, sargs[i], &mut trail);
+                for j in inner.len() {
+                    add_region(&mut rs, inner[j]);
+                }
+            }
+        }
+    }
     return rs;
 }
 fn intersects(a: &[u64], b: &[u64]) -> bool {
@@ -9235,6 +9247,40 @@ fn callback_bonds(c: &mut C, receiver: u64, dst: u64, storage: u64) {
         }
     }
 }
+fn has_mut_or_closure_borrow(c: &mut C, ty: u64, depth: u64) -> bool {
+    if (depth > 16) || !is_type_id(ty) {
+        return false;
+    }
+    k := ty_kind(&mut c, ty);
+    if (k == 5) || (k == 7) || (k == 27) {
+        return ty_mode(&mut c, ty) != 0;
+    }
+    if k == 20 {
+        return true;
+    }
+    if types::is_region_wrapper(k) {
+        return has_mut_or_closure_borrow(&mut c, ty_arg(&mut c, ty), depth + 1);
+    }
+    if (k == 8) || (k == 44) {
+        args := type_args(&mut c, ty);
+        for i in args.len() {
+            if (args[i] != NO_TYPE) && has_mut_or_closure_borrow(&mut c, args[i], depth + 1) {
+                return true;
+            }
+        }
+        if k == 8 {
+            d := ty_arg(&mut c, ty);
+            count := c.decls[d].count;
+            for i in count {
+                f := field_type(&mut c, ty, i);
+                if has_mut_or_closure_borrow(&mut c, f, depth + 1) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
 fn call_bonds(
     c: &mut C,
     result: Val,
@@ -9315,6 +9361,11 @@ fn call_bonds(
             diag_help(&mut c, "return an owned value or derive the borrow from an input parameter with the declared lifetime");
             fail(&mut c, "borrowed result has no declared input source");
         }
+    } else if (holder != 0) && !has_bonds(&mut c, holder) && contains_borrow(&mut c, result.ty, 0)
+        && numbers_contain(&captures, STATIC_REGION) && !has_mut_or_closure_borrow(&mut c, result.ty, 0) {
+        // Callee returns a compound value (e.g. `(&static str)?`) whose borrows are all static shared data
+        // (validated by `validate_return` in the callee).
+        _ := add_external_capture(&mut c, holder, STATIC_REGION, 0);
     }
     pointer_results(&mut c, result.t, result.ty, first, &args);
     normalize_readonly(&mut c, result.t, result.ty);
@@ -9399,16 +9450,25 @@ fn seed_storage(c: &mut C, storage: u64, ty: u64) {
         return;
     }
     caps := type_caps(&mut c, ty, 0);
+    is_field_place := (storage != 0) && (storage <= c.check.places.len()) && (c.check.places[storage - 1].parent != 0);
     if (caps.len() == 0) && contains_borrow(&mut c, ty, 0) {
         source := external_place(&mut c, region, 0);
         loan := lend(&mut c, source, 0);
         bond_kind(&mut c, storage, loan, 1);
+        if is_field_place {
+            c.lazy_field_loans.push(loan);
+            c.lazy_field_loans.push(storage);
+        }
     }
     for i in caps.len() {
         r := caps[i];
         source := external_place(&mut c, r, 0);
         loan := lend(&mut c, source, 0);
         bond_kind(&mut c, storage, loan, 1);
+        if is_field_place {
+            c.lazy_field_loans.push(loan);
+            c.lazy_field_loans.push(storage);
+        }
     }
     return;
 }
@@ -11838,11 +11898,16 @@ fn stored_source(c: &mut C, slot: u64, ty: u64) {
             }
         }
     }
+    is_field_place := (place != 0) && (place <= c.check.places.len()) && (c.check.places[place - 1].parent != 0);
     if guarded != 0 {
         mode := ty_mode(&mut c, ty);
         source := external_place(&mut c, 18446744073709551615, 0);
         loan := lend(&mut c, source, mode);
         bond(&mut c, place, loan);
+        if is_field_place {
+            c.lazy_field_loans.push(loan);
+            c.lazy_field_loans.push(place);
+        }
         if k == 7 {
             mut authority := authority_of(&mut c, slot);
             r := resource(&mut c, slot);
@@ -11869,6 +11934,10 @@ fn stored_source(c: &mut C, slot: u64, ty: u64) {
     }
     mode := ty_mode(&mut c, ty);
     target := add_external_capture(&mut c, place, r, mode);
+    if is_field_place {
+        c.lazy_field_loans.push(c.check.loans.len());
+        c.lazy_field_loans.push(place);
+    }
     if k == 7 {
         authority := authority_of(&mut c, slot);
         set_target(&mut c, slot, target, authority);
@@ -12541,6 +12610,143 @@ fn lv_backedge_ok(c: &mut C, entry: &ownership::State) -> bool {
     }
     return true;
 }
+fn lazy_field_backedge_ok(c: &mut C, entry: &ownership::State) -> bool {
+    if c.lazy_field_loans.len() == 0 {
+        return false;
+    }
+    n_entry_places := ownership::state_place_count(&entry);
+    n_entry_loans := ownership::state_loan_count(&entry);
+    before := lv_ids(&entry);
+    now := lv_ids(&c.check);
+    mut bi := 0;
+    mut ni := 0;
+    while (ni < now.len()) && (now[ni] <= n_entry_loans) {
+        if (bi >= before.len()) || (now[ni] != before[bi]) {
+            return false;
+        }
+        ni += 1;
+        bi += 1;
+    }
+    if (bi < before.len()) && (before[bi] <= c.check.loans.len()) {
+        return false;
+    }
+    bonds_sync(&mut c);
+    while ni < now.len() {
+        id := now[ni];
+        ni += 1;
+        mut seed_place: u64 = 0;
+        mut li := 0;
+        while li + 1 < c.lazy_field_loans.len() {
+            if c.lazy_field_loans[li] == id {
+                seed_place = c.lazy_field_loans[li + 1];
+                break;
+            }
+            li += 2;
+        }
+        mut ok := false;
+        if seed_place != 0 {
+            l := &c.check.loans[id - 1];
+            lpar := l.parent;
+            lsrc := l.source;
+            if (lpar == 0) && (lsrc > n_entry_places) {
+                mut anc := seed_place;
+                mut has_entry_anc := false;
+                mut hops := 0;
+                while (anc != 0) && (anc <= c.check.places.len()) && (hops <= c.check.places.len()) {
+                    if anc <= n_entry_places {
+                        has_entry_anc = true;
+                        break;
+                    }
+                    anc = c.check.places[anc - 1].parent;
+                    hops += 1;
+                }
+                if has_entry_anc {
+                    mut aliased := false;
+                    for oi in now.len() {
+                        oid := now[oi];
+                        if oid != id {
+                            ol := &c.check.loans[oid - 1];
+                            if (ol.parent == id) || (ol.source == lsrc) {
+                                aliased = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !aliased {
+                        mut escaped := false;
+                        if id < c.bond_head.len() {
+                            mut j := c.bond_head[id];
+                            while j != 0 {
+                                holder := c.bonds[j - 1].holder;
+                                st := ownership::status(&c.check, holder);
+                                if ((st == 1) || (st == 3)) && !ownership::ancestor(&c.check, seed_place, holder) {
+                                    escaped = true;
+                                    break;
+                                }
+                                j = c.bond_next[j - 1];
+                            }
+                        }
+                        if !escaped {
+                            ok = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !ok && (c.check.loans[id - 1].mode == 0) {
+            mut cur := id - 1;
+            mut hops := 0;
+            while !ok && (hops <= c.check.loans.len()) {
+                cl := &c.check.loans[cur];
+                if cl.mode != 0 {
+                    break;
+                }
+                csrc := cl.source;
+                cpar := cl.parent;
+                for ej in before.len() {
+                    oid := before[ej];
+                    if (oid != 0) && (oid <= c.check.loans.len()) {
+                        old := &c.check.loans[oid - 1];
+                        if (old.mode == 0) && ((cpar == oid) || ((old.source == csrc) && (old.parent == cpar))) {
+                            ok = true;
+                            break;
+                        }
+                    }
+                }
+                if !ok && (cpar == 0) {
+                    for oi in c.origins.len() {
+                        if ownership::ancestor(&c.check, c.origins[oi].place, csrc) {
+                            mut has_excl := false;
+                            for ej in before.len() {
+                                oid := before[ej];
+                                if (oid != 0) && (oid <= c.check.loans.len()) {
+                                    old := &c.check.loans[oid - 1];
+                                    if (old.mode != 0) && (ownership::ancestor(&c.check, old.source, csrc) || ownership::ancestor(&c.check, csrc, old.source)) {
+                                        has_excl = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !has_excl {
+                                ok = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if ok || (cpar == 0) || (cpar > c.check.loans.len()) {
+                    break;
+                }
+                cur = cpar - 1;
+                hops += 1;
+            }
+        }
+        if !ok {
+            return false;
+        }
+    }
+    return true;
+}
 fn backedge_ok(c: &mut C, entry: &ownership::State) -> bool {
     code := ownership::backedge(&c.check, &entry);
     if code == 0 {
@@ -12564,6 +12770,7 @@ fn backedge_ok(c: &mut C, entry: &ownership::State) -> bool {
             }
         }
         if ownership::backedge_shared(&c.check, &entry, &stable) == 0 { return true; }
+        if lazy_field_backedge_ok(&mut c, &entry) { return true; }
     }
     if code != 3 {
         return (code == 4) && lv_backedge_ok(&mut c, &entry);
@@ -33179,9 +33386,17 @@ fn contains_borrow(c: &mut C, ty: u64, depth: u64) -> bool {
 fn borrow_walk(c: &mut C, ty: u64, trail: &mut []u64) -> bool {
     k := ty_kind(&mut c, ty);
     arg := ty_arg(&mut c, ty);
-    // `dyn<s> I` / `some I` may hold borrows from explicit regions.
+    // `dyn<s> I` / `some I` may hold borrows from explicit regions or associated type args.
     if ((k == 33) || (k == 44)) && (type_regions(&mut c, ty).len() != 0) {
         return true;
+    }
+    if k == 44 {
+        sargs := type_args(&mut c, ty);
+        for i in sargs.len() {
+            if (sargs[i] != NO_TYPE) && borrow_walk(&mut c, sargs[i], &mut trail) {
+                return true;
+            }
+        }
     }
     if k == 5 || k == 7 || k == 27 {
         return true;
@@ -35558,7 +35773,7 @@ fn result_union_type(c: &mut C, successes: []u64, failures: []u64) -> u64 {
 }
 
 fn parse_type(c: &mut C) -> u64 {
-    allow_some := types::replace(&mut c.allow_some_ret, 0);
+    allow_some := c.allow_some_ret;
     // Only this level stops at `?`; types nested inside (generic arguments, parentheses) take theirs.
     stop_at_option := types::replace(&mut c.no_option, 0);
     start := c.pos;
@@ -36072,6 +36287,7 @@ fn parse_some_iface_ref(c: &mut C) -> u64 {
     return id;
 }
 fn parse_some_type(c: &mut C) -> u64 {
+    saved_asr := types::replace(&mut c.allow_some_ret, 0);
     advance(&mut c);
     mut cap_bits := 0;
     id := parse_some_iface_ref(&mut c);
@@ -36120,6 +36336,7 @@ fn parse_some_type(c: &mut C) -> u64 {
             fixed.push(intern(&mut c, 15, extra_id));
         }
     }
+    c.allow_some_ret = saved_asr;
     return intern_args(&mut c, 44, id, cap_bits, []u64(), fixed);
 }
 // Whether the type before the parser is `dyn I`: what `&dyn I` in a body borrows.
@@ -36533,6 +36750,7 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
         // A closure type introduces its own elision scope: elided input references get synthetic
         // per-call IDs (`CLOSURE_ELIDED_BASE + 1..`), and a single input lifetime flows to an
         // elided output reference (`Fn(&P) -> &u64`) without polluting the enclosing signature.
+        saved_asr_cl := types::replace(&mut c.allow_some_ret, 0);
         saved_pi := types::replace(&mut c.parsing_input, 0);
         saved_ir := types::take(&mut c.input_regions);
         saved_or := types::replace(&mut c.output_region, 0);
@@ -36582,6 +36800,7 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
                 params[pi] = finalize_non_elided_fn_param(&mut c, params[pi], &mut fmap, saved_pi != 0);
             }
         }
+        c.allow_some_ret = saved_asr_cl;
         return intern_args(&mut c, 20, result, fnmut + safety, closure_regions, params);
     }
     if same(first, "cfn") {
@@ -36611,6 +36830,7 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
         saved_pi := types::replace(&mut c.parsing_input, 0);
         saved_ir := types::take(&mut c.input_regions);
         saved_or := types::replace(&mut c.output_region, 0);
+        saved_asr_cfn := types::replace(&mut c.allow_some_ret, 0);
         saved_ci := types::replace(&mut c.closure_input, 1);
         saved_lt := types::replace(&mut c.local_type, 0);
         saved_ce := types::replace(&mut c.closure_elide_next, CLOSURE_ELIDED_BASE);
@@ -36677,6 +36897,7 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
                 params[pi] = finalize_non_elided_fn_param(&mut c, params[pi], &mut fmap, saved_pi != 0);
             }
         }
+        c.allow_some_ret = saved_asr_cfn;
         return intern_args(&mut c, 25, result, cfn_bounds, []u64(), params);
     }
     if same(first, "fn") {
@@ -36694,6 +36915,7 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
         saved_pi := types::replace(&mut c.parsing_input, 0);
         saved_ir := types::take(&mut c.input_regions);
         saved_or := types::replace(&mut c.output_region, 0);
+        saved_asr_fn := types::replace(&mut c.allow_some_ret, 0);
         saved_ci := types::replace(&mut c.closure_input, 1);
         saved_lt := types::replace(&mut c.local_type, 0);
         saved_ce := types::replace(&mut c.closure_elide_next, CLOSURE_ELIDED_BASE);
@@ -36735,6 +36957,7 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
                 params[pi] = finalize_non_elided_fn_param(&mut c, params[pi], &mut fmap, saved_pi != 0);
             }
         }
+        c.allow_some_ret = saved_asr_fn;
         return intern_args(&mut c, 12, result, safety + fn_bounds, []u64(), params);
     }
     if same(first, "u64") {
@@ -42649,6 +42872,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         move_at: []u64(),
         move_file: []u64(),
         origins: []Origin(),
+        lazy_field_loans: []u64(),
         scope_end: s.scope_end,
         ln_file: 0,
         ln_toks_len: 0,
@@ -44440,6 +44664,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
     c.move_at.clear();
     c.move_file.clear();
     c.origins.clear();
+    c.lazy_field_loans.clear();
     c.loop_frames.clear();
     c.defers.clear();
     c.in_defer = 0;
@@ -44694,7 +44919,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
         c.allow_some_ret = ((export == 0) && (c.current_impl == 0)).u64();
         ret = parse_type(&mut c);
         c.allow_some_ret = 0;
-        if (pass == 4) && (ty_kind(&mut c, ret) == 44) {
+        if (pass == 4) && contains_some(&mut c, ret) {
             if c.some_discover != 0 {
                 ret = c.some_expected;
             } else if c.current_spec != 0 {
@@ -44909,7 +45134,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
         // instantiates it may not have this file (B1 stage 3). Capture the declaration's own text
         // while this file is the loaded one: `position` is the `fn` token and `skip_braces` leaves
         // `c.pos` just past the closing brace.
-        if (typecount != 0) || (ty_kind(&mut c, ret) == 44) {
+        if (typecount != 0) || contains_some(&mut c, ret) {
             from := c.toks[position].start;
             skip_braces(&mut c);
             // `index` is `c.funcs.len()` after the push, so the record is at `index - 1`.
@@ -44925,7 +45150,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
         }
         return;
     }
-    if (pass == 3) && (c.current_spec == 0) && (ty_kind(&mut c, ret) == 44) {
+    if (pass == 3) && (c.current_spec == 0) && contains_some(&mut c, ret) {
         skip_braces(&mut c);
         return;
     }
@@ -45337,7 +45562,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
         c.export_fret = fret;
     } else {
         c.export_fret = 0;
-        if ty_kind(&mut c, ret) != 44 {
+        if !contains_some(&mut c, ret) {
             begin_result_dest(&mut c, ret, count);
         }
         store_params(&mut c, count);
@@ -70501,6 +70726,13 @@ fn variant(c: &mut C, d: u64, name: &[u8], explicit: u64) -> Val {
     mut map := constructor_map(&mut c, d, hint);
     k := find_field(&mut c, d, name);
     vkind := c.fields[c.decls[d].first + k].variant_kind;
+    if (c.some_discover != 0) && ((vkind == 1) || (vkind == 2) || is(&mut c, "(") || is(&mut c, "{")) {
+        for mi in map.len() {
+            if (map[mi] != NO_TYPE) && contains_some(&mut c, map[mi]) {
+                map[mi] = NO_TYPE;
+            }
+        }
+    }
     mut payload := imm(&mut c, 0);
     mut source := 0;
     mut has := 0;
@@ -71236,6 +71468,181 @@ fn unalias_generic(c: &mut C, ty: u64, depth: u64) -> u64 {
     return intern_args(&mut c, k, arg, mode, rs, nargs);
 }
 // ---- S17 return-position opaque interface types (`-> some I<Item = T>`) ----
+fn contains_some_walk(c: &mut C, ty: u64, depth: u64) -> bool {
+    if (depth > 16) || !is_type_id(ty) {
+        return false;
+    }
+    k := ty_kind(&mut c, ty);
+    if k == 44 {
+        return true;
+    }
+    if (k == 6) || (k == 16) || (k == 32) {
+        return contains_some_walk(&mut c, ty_arg(&mut c, ty), depth + 1);
+    }
+    if k == 8 {
+        args := type_args(&mut c, ty);
+        for i in args.len() {
+            if (args[i] != NO_TYPE) && contains_some_walk(&mut c, args[i], depth + 1) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+fn contains_some(c: &mut C, ty: u64) -> bool {
+    return contains_some_walk(&mut c, ty, 0);
+}
+fn merge_some_inferred(c: &mut C, prev: u64, next: u64) -> u64 {
+    if prev == NO_TYPE {
+        return next;
+    }
+    if next == NO_TYPE {
+        return prev;
+    }
+    if ty_kind(&mut c, prev) == 44 {
+        return next;
+    }
+    if ty_kind(&mut c, next) == 44 {
+        return prev;
+    }
+    if same_type(&mut c, prev, next) != 0 {
+        return prev;
+    }
+    pk := ty_kind(&mut c, prev);
+    nk := ty_kind(&mut c, next);
+    if pk != nk {
+        return NO_TYPE;
+    }
+    if (pk == 6) || (pk == 16) || (pk == 32) {
+        m := merge_some_inferred(&mut c, ty_arg(&mut c, prev), ty_arg(&mut c, next));
+        if m == NO_TYPE {
+            return NO_TYPE;
+        }
+        return intern_args(&mut c, pk, m, ty_mode(&mut c, prev), type_regions(&mut c, prev), type_args(&mut c, prev));
+    }
+    if pk == 8 {
+        pd := ty_arg(&mut c, prev);
+        nd := ty_arg(&mut c, next);
+        if pd != nd {
+            return NO_TYPE;
+        }
+        pa := type_args(&mut c, prev);
+        na := type_args(&mut c, next);
+        if pa.len() != na.len() {
+            return NO_TYPE;
+        }
+        mut out := []u64();
+        for i in pa.len() {
+            m := merge_some_inferred(&mut c, pa[i], na[i]);
+            if m == NO_TYPE {
+                return NO_TYPE;
+            }
+            out.push(m);
+        }
+        return intern_args(&mut c, 8, pd, ty_mode(&mut c, prev), type_regions(&mut c, prev), out);
+    }
+    return NO_TYPE;
+}
+fn inject_some_result(c: &mut C, expected: u64, rty: u64) -> u64 {
+    if !is_result_union(&mut c, expected) {
+        return rty;
+    }
+    args := type_args(&mut c, expected);
+    for i in args.len() {
+        if !contains_some(&mut c, args[i]) && (same_type(&mut c, rty, args[i]) != 0) {
+            return expected;
+        }
+    }
+    mut out := []u64();
+    mut replaced := false;
+    for i in args.len() {
+        if !replaced && (ty_kind(&mut c, args[i]) == 44) {
+            out.push(rty);
+            replaced = true;
+        } else {
+            out.push(args[i]);
+        }
+    }
+    if !replaced {
+        return rty;
+    }
+    return intern_args(&mut c, 8, ty_arg(&mut c, expected), ty_mode(&mut c, expected), type_regions(&mut c, expected), out);
+}
+fn check_some_structure(c: &mut C, concrete: u64, expected: u64, template: u64) {
+    if ty_kind(&mut c, expected) == 44 {
+        if ty_kind(&mut c, concrete) == 44 {
+            fail_in_file(&mut c, c.funcs[template].file, c.funcs[template].pos, "`-> some` function has no concrete return expression to determine a concrete type");
+        }
+        check_some_contract(&mut c, concrete, expected, template);
+        return;
+    }
+    if !contains_some(&mut c, expected) {
+        if same_type(&mut c, concrete, expected) == 0 {
+            mut msg := copy_bytes("return type `");
+            push_bytes(&mut msg, spell_type(&mut c, true, concrete));
+            push_bytes(&mut msg, "` does not match declared return type `");
+            push_bytes(&mut msg, spell_type(&mut c, true, expected));
+            push_bytes(&mut msg, "`");
+            fail_in_file(&mut c, c.funcs[template].file, c.funcs[template].pos, msg);
+        }
+        return;
+    }
+    ek := ty_kind(&mut c, expected);
+    ck := ty_kind(&mut c, concrete);
+    if ek != ck {
+        mut msg := copy_bytes("return type `");
+        push_bytes(&mut msg, spell_type(&mut c, true, concrete));
+        push_bytes(&mut msg, "` does not match declared return type `");
+        push_bytes(&mut msg, spell_type(&mut c, true, expected));
+        push_bytes(&mut msg, "`");
+        fail_in_file(&mut c, c.funcs[template].file, c.funcs[template].pos, msg);
+    }
+    if (ek == 6) || (ek == 16) || (ek == 32) {
+        check_some_structure(&mut c, ty_arg(&mut c, concrete), ty_arg(&mut c, expected), template);
+        return;
+    }
+    if ek == 8 {
+        if ty_arg(&mut c, concrete) != ty_arg(&mut c, expected) {
+            mut msg := copy_bytes("return type `");
+            push_bytes(&mut msg, spell_type(&mut c, true, concrete));
+            push_bytes(&mut msg, "` does not match declared return type `");
+            push_bytes(&mut msg, spell_type(&mut c, true, expected));
+            push_bytes(&mut msg, "`");
+            fail_in_file(&mut c, c.funcs[template].file, c.funcs[template].pos, msg);
+        }
+        ca := type_args(&mut c, concrete);
+        ea := type_args(&mut c, expected);
+        if ca.len() != ea.len() {
+            fail_in_file(&mut c, c.funcs[template].file, c.funcs[template].pos, "return type arity mismatch for `-> some`");
+        }
+        for i in ea.len() {
+            check_some_structure(&mut c, ca[i], ea[i], template);
+        }
+    }
+}
+fn seal_some_structure(c: &mut C, concrete: u64, expected: u64) -> u64 {
+    if ty_kind(&mut c, expected) == 44 {
+        return seal_some_type(&mut c, concrete, expected);
+    }
+    if !contains_some(&mut c, expected) {
+        return concrete;
+    }
+    ek := ty_kind(&mut c, expected);
+    if (ek == 6) || (ek == 16) || (ek == 32) {
+        inner := seal_some_structure(&mut c, ty_arg(&mut c, concrete), ty_arg(&mut c, expected));
+        return intern_args(&mut c, ek, inner, ty_mode(&mut c, concrete), type_regions(&mut c, concrete), type_args(&mut c, concrete));
+    }
+    if ek == 8 {
+        ca := type_args(&mut c, concrete);
+        ea := type_args(&mut c, expected);
+        mut out := []u64();
+        for i in ea.len() {
+            out.push(seal_some_structure(&mut c, ca[i], ea[i]));
+        }
+        return intern_args(&mut c, 8, ty_arg(&mut c, concrete), ty_mode(&mut c, concrete), type_regions(&mut c, concrete), out);
+    }
+    return concrete;
+}
 fn check_some_contract(c: &mut C, concrete: u64, some_ty: u64, template: u64) {
     primary := ty_arg(&mut c, some_ty);
     if !satisfies_interface(&mut c, concrete, primary) {
@@ -71369,6 +71776,7 @@ fn resolve_some_call(c: &mut C, template: u64, map: &[u64], expected_some: u64, 
     saved_move_at := types::take(&mut c.move_at);
     saved_move_file := types::take(&mut c.move_file);
     saved_origins := types::take(&mut c.origins);
+    saved_lazy_field_loans := types::take(&mut c.lazy_field_loans);
     saved_next := types::replace(&mut c.next, 0);
     saved_homes := types::take(&mut c.result_homes);
     saved_valid_enum_slots := types::take(&mut c.valid_enum_slots);
@@ -71493,6 +71901,7 @@ fn resolve_some_call(c: &mut C, template: u64, map: &[u64], expected_some: u64, 
     c.move_at = saved_move_at;
     c.move_file = saved_move_file;
     c.origins = saved_origins;
+    c.lazy_field_loans = saved_lazy_field_loans;
     c.next = saved_next;
     c.result_homes = saved_homes;
     c.valid_enum_slots = saved_valid_enum_slots;
@@ -71561,8 +71970,8 @@ fn resolve_some_call(c: &mut C, template: u64, map: &[u64], expected_some: u64, 
     if inferred == NO_TYPE {
         fail_in_file(&mut c, c.funcs[template].file, c.funcs[template].pos, "`-> some` function has no return expression to determine a concrete type");
     }
-    check_some_contract(&mut c, inferred, expected_some, template);
-    opaque_ret := seal_some_type(&mut c, inferred, expected_some);
+    check_some_structure(&mut c, inferred, expected_some, template);
+    opaque_ret := seal_some_structure(&mut c, inferred, expected_some);
     c.specs[spec_idx].ret = inferred;
     c.some_cache.push(SomeCacheEntry {
         template: template,
@@ -71636,7 +72045,7 @@ fn emit_specializations(c: &mut C) {
     c.fn_why = why_before;
     // Validate even uncalled non-generic `-> some` functions defined in this build.
     for si in count {
-        if (c.funcs[si].types == 0) && (c.funcs[si].contract == 0) && (ty_kind(&mut c, c.funcs[si].ret) == 44) {
+        if (c.funcs[si].types == 0) && (c.funcs[si].contract == 0) && contains_some(&mut c, c.funcs[si].ret) {
             sm := c.funcs[si].module.clone();
             if !iface_owned(&mut c, sm) {
                 empty_m := []u64();
@@ -71693,7 +72102,7 @@ fn drain_specs(c: &mut C, from: u64) -> u64 {
             i = i + 1;
             continue;
         }
-        if ty_kind(&mut c, c.specs[i].ret) == 44 {
+        if contains_some(&mut c, c.specs[i].ret) {
             sargs_p := copy_numbers(&c.specs[i].args);
             sret_p := c.specs[i].ret;
             scpos_p := c.specs[i].call_pos;
@@ -72634,6 +73043,24 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
                     && same(c.decls[c.funcs[f - 1].owner - 1].name, "Map") {
                     want = reference_type(&mut c, map[0], 0);
                 }
+                if (want == NO_TYPE) && (argi < count) && (c.raw == 0) && (kind(&mut c) == 38) {
+                    f_ref := c.params[template_first + argi];
+                    if (ty_kind(&mut c, f_ref) == 7) && (ty_kind(&mut c, ty_arg(&mut c, f_ref)) == 9) {
+                        mut np := c.pos + 1;
+                        if is_at(&mut c, np, "mut") {
+                            np += 1;
+                        }
+                        if (kind_at(&mut c, np) == 1) && ((kind_at(&mut c, np + 1) == 44) || (kind_at(&mut c, np + 1) == 41)) {
+                            ll := find_local(&mut c, tok_text(&mut c, np));
+                            if ll != 0 {
+                                lk := ty_kind(&mut c, local_ty(&mut c, ll - 1));
+                                if (lk == 5) || (lk == 27) {
+                                    want = f_ref;
+                                }
+                            }
+                        }
+                    }
+                }
                 if (want == NO_TYPE) && (argi < count) && (c.raw == 0) && (kind(&mut c) == 1)
                     && ((kind_at(&mut c, c.pos + 1) == 44) || (kind_at(&mut c, c.pos + 1) == 41)
                         || (kind_at(&mut c, c.pos + 1) == 260)
@@ -73525,7 +73952,7 @@ fn emit_resolved_call(
         }
         if (c.validating == 0) && (contract == 0) {
             c.pos = call_at;
-            if ty_kind(&mut c, ret) == 44 {
+            if contains_some(&mut c, ret) {
                 rs := resolve_some_call(&mut c, f - 1, &map, ret, call_at);
                 c.pos = after;
                 symbol = special_name(&mut c, rs[0]);
@@ -73540,7 +73967,7 @@ fn emit_resolved_call(
                 first = spec.first;
                 signature_ret = spec.ret;
             }
-        } else if (c.some_discover != 0) && (contract == 0) && (ty_kind(&mut c, ret) == 44) {
+        } else if (c.some_discover != 0) && (contract == 0) && contains_some(&mut c, ret) {
             c.pos = call_at;
             rs := resolve_some_call(&mut c, f - 1, &map, ret, call_at);
             c.pos = after;
@@ -73555,7 +73982,7 @@ fn emit_resolved_call(
                 c.params.push(bound);
             }
         }
-    } else if (contract == 0) && (ty_kind(&mut c, ret) == 44) && ((c.validating == 0) || (c.some_discover != 0)) {
+    } else if (contract == 0) && contains_some(&mut c, ret) && ((c.validating == 0) || (c.some_discover != 0)) {
         c.pos = call_at;
         empty_m := []u64();
         rs := resolve_some_call(&mut c, f - 1, &empty_m, ret, call_at);
@@ -84319,6 +84746,7 @@ fn isolated_body_type(c: &mut C, start: u64, names: &[[]u8], params: &[u64], all
     saved_move_at := types::take(&mut c.move_at);
     saved_move_file := types::take(&mut c.move_file);
     saved_origins := types::take(&mut c.origins);
+    saved_lazy_field_loans := types::take(&mut c.lazy_field_loans);
     saved_next := types::replace(&mut c.next, 0);
     saved_homes := types::take(&mut c.result_homes);
     saved_valid_enum_slots := types::take(&mut c.valid_enum_slots);
@@ -84460,6 +84888,7 @@ fn isolated_body_type(c: &mut C, start: u64, names: &[[]u8], params: &[u64], all
     c.move_at = saved_move_at;
     c.move_file = saved_move_file;
     c.origins = saved_origins;
+    c.lazy_field_loans = saved_lazy_field_loans;
     c.next = saved_next;
     c.result_homes = saved_homes;
     c.valid_enum_slots = saved_valid_enum_slots;
@@ -86768,6 +87197,7 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
         c.move_at = []u64();
         c.move_file = []u64();
         c.origins = []Origin();
+        c.lazy_field_loans = []u64();
         c.loop_frames = []LoopFrame();
         c.defers = []Defer();
         c.in_defer = 0;
@@ -89019,22 +89449,83 @@ fn iterator_loop(c: &mut C, name: []u8, vt: u64, vty: u64, loopbase: u64, for_ha
     if ty_kind(&mut c, xty) == 7 {
         xty = ty_arg(&mut c, xty);
     }
-    if ty_kind(&mut c, xty) != 8 {
-        return false;
-    }
-    d := ty_arg(&mut c, xty);
-    if c.decls[d].is_enum != 0 {
-        return false;
-    }
-    mut owner := private_module(".inherent_", d);
-    mut f := find_func(&mut c, owner, "next");
-    if f == 0 {
-        // Also support any type implementing `iter::Iterator` without a duplicate inherent `next`.
+    xk := ty_kind(&mut c, xty);
+    mut owner := []u8();
+    mut f := 0;
+    mut call_xty := xty;
+    if xk == 8 {
+        d := ty_arg(&mut c, xty);
+        if c.decls[d].is_enum != 0 {
+            return false;
+        }
+        owner = private_module(".inherent_", d);
+        f = find_func(&mut c, owner, "next");
+        if f == 0 {
+            // Also support any type implementing `iter::Iterator` without a duplicate inherent `next`.
+            iter_iface := find_interface(&c, "iter", "Iterator");
+            if iter_iface != 0 {
+                impl_id := find_implementation(&mut c, iter_iface, xty);
+                if impl_id != 0 {
+                    cand := private_module(".impl_", impl_id);
+                    mf := find_func(&mut c, cand, "next");
+                    if mf != 0 {
+                        owner = cand;
+                        f = mf;
+                    }
+                }
+            }
+        }
+    } else if xk == 10 {
         iter_iface := find_interface(&c, "iter", "Iterator");
-        if iter_iface != 0 {
-            impl_id := find_implementation(&mut c, iter_iface, xty);
+        ident_id := ty_mode(&mut c, xty);
+        if (iter_iface != 0) && (ident_id != 0) && (ident_id <= c.alias_bounds.len())
+            && numbers_contain(&c.alias_bounds[ident_id - 1], iter_iface) {
+            concrete := base_type(&mut c, xty);
+            mut impl_id := find_implementation(&mut c, iter_iface, concrete);
+            if impl_id == 0 {
+                impl_index_sync(&mut c);
+                if iter_iface < c.impl_by_contract.len() {
+                    blen := c.impl_by_contract[iter_iface].len();
+                    for bi in blen {
+                        idx := c.impl_by_contract[iter_iface][bi];
+                        if impl_match(&mut c, idx + 1, concrete).0 {
+                            impl_id = idx + 1;
+                            break;
+                        }
+                    }
+                }
+            }
             if impl_id != 0 {
                 cand := private_module(".impl_", impl_id);
+                mf := find_func(&mut c, cand, "next");
+                if mf != 0 {
+                    owner = cand;
+                    f = mf;
+                    call_xty = concrete;
+                }
+            }
+        }
+    } else if xk == 9 {
+        iter_iface := find_interface(&c, "iter", "Iterator");
+        if iter_iface != 0 {
+            proofs := type_args(&mut c, xty);
+            mut has_iter := false;
+            for pi in proofs.len() {
+                if ty_kind(&mut c, proofs[pi]) == 15 {
+                    bid := ty_arg(&mut c, proofs[pi]);
+                    if bid == iter_iface {
+                        has_iter = true;
+                        break;
+                    }
+                    supers := all_supers(&mut c, bid);
+                    if numbers_contain(&supers, iter_iface) {
+                        has_iter = true;
+                        break;
+                    }
+                }
+            }
+            if has_iter {
+                cand := private_module(".interface_", iter_iface);
                 mf := find_func(&mut c, cand, "next");
                 if mf != 0 {
                     owner = cand;
@@ -89042,6 +89533,18 @@ fn iterator_loop(c: &mut C, name: []u8, vt: u64, vty: u64, loopbase: u64, for_ha
                 }
             }
         }
+    } else if xk == 44 {
+        iter_iface := find_interface(&c, "iter", "Iterator");
+        if (iter_iface != 0) && satisfies_interface(&mut c, xty, iter_iface) {
+            cand := private_module(".interface_", iter_iface);
+            mf := find_func(&mut c, cand, "next");
+            if mf != 0 {
+                owner = cand;
+                f = mf;
+            }
+        }
+    } else {
+        return false;
     }
     if f == 0 {
         return false;
@@ -89081,7 +89584,7 @@ fn iterator_loop(c: &mut C, name: []u8, vt: u64, vty: u64, loopbase: u64, for_ha
     sp.flags = patterns::PF_VAR_BUILTIN | patterns::PF_VAR_PARENS;
     sp.kids.push(bid);
     spid := patterns::push_pat(&mut some_a, sp);
-    unified_loop(&mut c, false, true, &mut some_a, spid, owner, input, inty, xty, formal, for_has_pat, for_pa, for_pid);
+    unified_loop(&mut c, false, true, &mut some_a, spid, owner, input, inty, call_xty, formal, for_has_pat, for_pa, for_pid);
     // Everything the iterable expression made ends with the loop: the hidden iterator is dropped,
     // and the `&mut it` reborrow of a lent iterator releases its loan.
     cleanup(&mut c, loopbase);
@@ -97262,7 +97765,7 @@ fn reference_borrow(c: &mut C, write: u64, expected: u64) -> Val {
                 }
                 lmut := c.locals[l - 1].mutable;
                 lmode := ty_mode(&mut c, lt);
-                want_ref_to_slice := (ek == 7) && ((einner == 5) || (einner == 27));
+                want_ref_to_slice := (ek == 7) && ((einner == 5) || (einner == 27) || (einner == 9));
                 mut_binding_readonly_slice := (write != 0) && (lmode == 0) && (lmut != 0) && ((expected == NO_TYPE) || ((ek != 5) && (ek != 27)));
                 if !want_ref_to_slice && !mut_binding_readonly_slice {
                     if write != 0 && ty_mode(&mut c, lt) == 0 {
@@ -109294,6 +109797,7 @@ fn local_type_item(c: &mut C) {
         sv_move_at := types::take(&mut c.move_at);
         sv_move_file := types::take(&mut c.move_file);
         sv_origins := types::take(&mut c.origins);
+        sv_lazy_field_loans := types::take(&mut c.lazy_field_loans);
         sv_loop_frames := types::take(&mut c.loop_frames);
         sv_defers := types::take(&mut c.defers);
         sv_in_defer := types::replace(&mut c.in_defer, 0);
@@ -109367,6 +109871,7 @@ fn local_type_item(c: &mut C) {
         c.move_at = sv_move_at;
         c.move_file = sv_move_file;
         c.origins = sv_origins;
+        c.lazy_field_loans = sv_lazy_field_loans;
         c.loop_frames = sv_loop_frames;
         c.defers = sv_defers;
         c.in_defer = sv_in_defer;
@@ -109445,6 +109950,7 @@ fn local_generic_fn(c: &mut C) {
     sv_move_at := types::take(&mut c.move_at);
     sv_move_file := types::take(&mut c.move_file);
     sv_origins := types::take(&mut c.origins);
+    sv_lazy_field_loans := types::take(&mut c.lazy_field_loans);
     sv_loop_frames := types::take(&mut c.loop_frames);
     sv_defers := types::take(&mut c.defers);
     sv_in_defer := types::replace(&mut c.in_defer, 0);
@@ -109485,6 +109991,7 @@ fn local_generic_fn(c: &mut C) {
     c.move_at = sv_move_at;
     c.move_file = sv_move_file;
     c.origins = sv_origins;
+    c.lazy_field_loans = sv_lazy_field_loans;
     c.loop_frames = sv_loop_frames;
     c.defers = sv_defers;
     c.in_defer = sv_in_defer;
@@ -109698,20 +110205,28 @@ fn return_exit(c: &mut C, how: u64) {
     // Context lowering (None/Some, union injection, a function used as a closure) is not a
     // check: an `unsafe module` needs the value built the same way everywhere, or a `!` on a
     // None that was left as a raw 0 dereferences a null payload instead of aborting.
-    if ty_kind(&mut c, expected_result) == 44 {
+    if contains_some(&mut c, expected_result) {
         c.in_return = 0;
         after := types::replace(&mut c.pos, rstart);
         if c.some_discover != 0 {
-            if c.some_inferred == NO_TYPE {
-                c.some_inferred = v.ty;
-                c.some_first_pos = rstart;
-            } else if same_type(&mut c, v.ty, c.some_inferred) == 0 {
+            mut rty := v.ty;
+            if (c.none_start == rstart) && (c.none_end == rend) && is_option_storage(&mut c, expected_result) {
+                rty = expected_result;
+            } else if is_result_union(&mut c, expected_result) && !is_result_union(&mut c, rty) {
+                rty = inject_some_result(&mut c, expected_result, rty);
+            }
+            merged := merge_some_inferred(&mut c, c.some_inferred, rty);
+            if merged == NO_TYPE {
                 mut msg := copy_bytes("type mismatch in `-> some` return: earlier return has type `");
                 push_bytes(&mut msg, spell_type(&mut c, true, c.some_inferred));
                 push_bytes(&mut msg, "`, found `");
-                push_bytes(&mut msg, spell_type(&mut c, true, v.ty));
+                push_bytes(&mut msg, spell_type(&mut c, true, rty));
                 push_bytes(&mut msg, "` (all returns of a `-> some` function must have one concrete type)");
                 fail(&mut c, msg);
+            }
+            c.some_inferred = merged;
+            if c.some_first_pos == 0 {
+                c.some_first_pos = rstart;
             }
         }
         validate_return(&mut c, val(v.t, v.ty));
@@ -109728,7 +110243,7 @@ fn return_exit(c: &mut C, how: u64) {
     // (often `}` for a tail or the statement after an explicit `return`).
     after := types::replace(&mut c.pos, rstart);
     if c.raw == 0 {
-        cmp_ty := if (c.current_spec != 0) && (ty_kind(&mut c, c.funcs[c.specs[c.current_spec - 1].template].ret) == 44) {
+        cmp_ty := if (c.current_spec != 0) && contains_some(&mut c, c.funcs[c.specs[c.current_spec - 1].template].ret) {
             unalias_generic(&mut c, v.ty, 0)
         } else {
             v.ty
@@ -110727,6 +111242,12 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
                     if refmode != 0 && (k == 4 || (k == 5 && ty_mode(&mut c, x.ty) == 0)) {
                         fail(&mut c, "writing bytes needs a byte sequence or a mutable byte view");
                     }
+                } else if (k == 5) && (ty_mode(&mut c, x.ty) != 0) {
+                    // `for b in s` on `&mut [u8]`: borrow each byte mutably (`&mut u8`),
+                    // matching `for x in s` on `&mut [T]`.
+                    byref = 1;
+                    refmode = 1;
+                    elemty = int_type(&mut c, 8, 0);
                 }
             } else {
                 if (k == 6) || (k == 27) {
@@ -110741,9 +111262,10 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
                     // guard bonds via `projected_source`.
                     ak := ty_kind(&mut c, a);
                     shared_elem := ((ak == 5) || (ak == 7) || (ak == 27)) && (ty_mode(&mut c, a) == 0);
+                    copy_elem := scalar(&mut c, a) || type_is_copy(&mut c, a, 0);
                     if shared_elem && (ty_kind(&mut c, v.ty) == 6) {
                         shared_copy = 1;
-                    } else if (!scalar(&mut c, a)) && (ty_kind(&mut c, v.ty) == 6) {
+                    } else if (!copy_elem) && (ty_kind(&mut c, v.ty) == 6) {
                         owned := move_value(&mut c, v);
                         bind(&mut c, copy_bytes("__iterated"), owned.ty, owned.t, 0);
                         hidden_local = c.locals.len();
@@ -110764,10 +111286,10 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
                                 byref = 1;
                                 refmode = ty_mode(&mut c, x.ty);
                             } else {
-                                if !scalar(&mut c, a) {
+                                if !copy_elem {
                                     fail(
                                         &mut c,
-                                        "for x in v over non-scalar elements needs &v (each element is borrowed)"
+                                        "for x in v over non-Copy elements needs &v (each element is borrowed)"
                                     );
                                 }
                             }
@@ -111141,10 +111663,28 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
                     }
                     width := flat_bytes(&mut c, elemty);
                     mut element := 0;
+                    mut copied_elem := false;
                     if (width != 0) && (bytewise == 0) {
                         // The element's words, read in place; owning them copies them to a box.
                         element = flat_element(&mut c, seq, i, width, whole);
-                        c.interior.push(element);
+                        if (consume == 0) && (shared_copy == 0) && !scalar(&mut c, elemty) && type_is_copy(&mut c, elemty, 0) {
+                            if is_array(&mut c, base_type(&mut c, elemty)) {
+                                copied := array_fresh_copy(&mut c, element, elemty);
+                                c.array_fresh.push(copied);
+                                own(&mut c, copied, elemty);
+                                element = copied;
+                                copied_elem = true;
+                            } else if framed(&mut c, elemty) {
+                                copied := frame_copy(&mut c, element, elemty);
+                                c.temps.push(copied);
+                                copy_place(&mut c, copied, elemty);
+                                element = copied;
+                                copied_elem = true;
+                            }
+                        }
+                        if !copied_elem {
+                            c.interior.push(element);
+                        }
                     } else {
                         if whole && (bytewise == 0) && (consume == 0) {
                             // The element's word, through the unchecked address.
@@ -117115,7 +117655,7 @@ fn fx_summary_of(c: &mut C, index: u64) -> FxSummary {
     if contract != 0 {
         return fx_summary_bound(caps, FX_SUM_METHOD);
     }
-    if (types != 0) || (ty_kind(&mut c, c.funcs[index].ret) == 44) {
+    if (types != 0) || contains_some(&mut c, c.funcs[index].ret) {
         return fx_summary_bound(caps, FX_SUM_TEMPLATE);
     }
     if (ext == 1) || (ext == 3) {
@@ -118368,7 +118908,7 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
     if (no_alloc != 0) || (no_panic != 0) || (no_block != 0) || (det != 0) {
         c.fx_any = 1;
     }
-    if ((types != 0) || (ty_kind(&mut c, ret) == 44)) && (contract == 0) && (body.len() != 0) {
+    if ((types != 0) || contains_some(&mut c, ret)) && (contract == 0) && (body.len() != 0) {
         mut label := []u8();
         push_bytes(&mut label, p.path);
         label.push(58);
@@ -122292,6 +122832,7 @@ pub fn run_compiler() -> u64 {
         move_at: []u64(),
         move_file: []u64(),
         origins: []Origin(),
+        lazy_field_loans: []u64(),
         scope_end: 0,
         ln_file: 0,
         ln_toks_len: 0,

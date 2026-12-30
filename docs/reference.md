@@ -701,10 +701,11 @@ fn main() {
   - Callers see only the declared interface(s), fixed associated types, blanket impls (e.g. `IterExt`),
     and promised capabilities (`Copy`, `Send`, `Share`, `Owned`) — concrete fields, concrete type identity,
     and unpromised interfaces/capabilities remain opaque.
-  - Strictly limited to top-level return position of functions and inherent methods: refused in
-    parameters, struct fields, interface methods, `extern` functions, and nested types (such as
-    `(some Show)?`). All `return` paths and the tail expression must agree on one concrete type, and
-    recursive `-> some` functions are rejected.
+  - Strictly limited to return position of functions and inherent methods (including return wrappers
+    such as `(some Show)?`, `E!(some Show)`, and `(some A, B)`): refused in parameters, struct
+    fields, interface methods, `extern` functions, and callable types. All `return` paths and the
+    tail expression must agree on one concrete type for each `some` slot (with `None` and error
+    branches unifying cleanly), and recursive `-> some` functions are rejected.
   - Monomorphized directly with zero boxing or dynamic dispatch, reusing generic `.iface` body
     summaries for cross-module calls.
 - **Dynamic dispatch:**

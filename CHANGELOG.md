@@ -1,5 +1,15 @@
 ## Unreleased
 
+- **Wave 2 borrow-checker, `for`-loop, and opaque-return uniformity (`compiler/native.grl`, `compiler/ownership.grl`, `docs/reference.md`, `docs/deliberate-limits.md`):**
+  - **Compound `&static` returns (`call_bonds`):** Compound values containing only shared `&static` borrows (such as `(&static str)?` and `Error!(&static str)`) now retain their `STATIC_REGION` borrow provenance across calls, `match`, `if Some(t) :=`, and `.expect(...)` while keeping non-static escape attempts rejected by `validate_return`.
+  - **Loop field-borrow seeding (`stored_source`, `seed_storage`, `backedge_ok`):** Lazily materialized external reference fields of already-live loop-entry receivers (such as `self.out.push(b' ')` inside a `for`/`while` loop on `struct W<a> { out: &a mut []u8 }`) no longer trip false `E0008` backedge conflicts, while real cross-iteration reborrows and stashes remain rejected.
+  - **Uniform `for`-loop iteration (`iterator_loop`, `for` lowering):**
+    - `for x in it` now works uniformly over opaque `some iter::Iterator` values, generic `I: iter::Iterator` parameters (both template validation and specialization), and borrowing iterator methods (`fn evens(&self) -> some iter::Iterator<Item = &u64>`, with associated-type lifetimes propagated through `caps_walk` and `borrow_walk`).
+    - `for x in v` on `&mut [u8]` now yields `&mut u8` elements, matching `&mut [T]`.
+    - `for x in values` on `[]T` now copies elements without consuming `values` for all `Copy` element types (including `$copy struct`s and Copy fixed arrays), matching scalar vectors.
+  - **Nested return-position `some Interface` (`parse_type`, `resolve_some_call`):** Return types such as `(some Show)?`, `E!(some Show)`, and `(some A, B)` now discover, unify (including `None` and error branches), verify, and seal each `some` slot while continuing to reject `some` in parameters, fields, interface methods, and callable types.
+  - **Generic slice references (`call`, `reference_borrow`):** Passing `&v` for a slice binding `v: &[T]` to a generic `x: &U` parameter now borrows `v` as `&&[T]` (`U = &[T]`) instead of reborrowing as `&[T]` and failing with a generic shape mismatch.
+
 - **Refactoring invariance, generic borrow precision, and value-generic fixes (`README.md`, `compiler/native.grl`, `compiler/validate.grl`, `docs/deliberate-limits.md`):**
   - Fixed the opening `README.md` example (`u8[10, 20, 30]` -> `[]u8[10, 20, 30]`).
   - **Owned tail returns & unrelated generic borrow parameters (`captured_bonds`):** Concrete owned return types with no explicit or hidden borrows (such as `string` returned directly from `v.iter().map(...).fold(...)`) no longer retain spurious input borrows; generic calls whose borrow-carrying type arguments do not reach the template return type (such as `Map::get<a, Q>(&a self, key: Q) -> (&a V)?`) no longer tie the returned reference to `key`'s lifetime, allowing `fn get(&self, k: &str) -> (&string)?` and temporary lookup keys.

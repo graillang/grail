@@ -83,10 +83,11 @@ Where code attempts a refused feature, the compiler rejects it with a targeted d
   string-literal prefix alongside `"..."`, `b"..."`, and `f"..."`.
 
 ### 12. Limited opaque return types (`-> some Interface`, S17)
-- **Why bounded:** Return-position `-> some Interface` is deliberately restricted to top-level return
-  position of functions and inherent methods with a single concrete return type across all return
-  paths — never in parameters, struct fields, interface methods, `extern` functions, nested types
-  such as `(some Show)?`, or recursive functions — so it reuses monomorphization and `.iface`
+- **Why bounded:** Return-position `-> some Interface` is deliberately restricted to return position
+  of functions and inherent methods (including return wrappers such as `(some Show)?`,
+  `E!(some Show)`, and tuples `(some A, B)`) with a single concrete type per `some` slot across all
+  return paths — never in parameters, struct fields, interface methods, `extern` functions, function
+  pointer / closure types, or recursive functions — so it reuses monomorphization and `.iface`
   generic body summaries without introducing existential types or a second compilation mechanism.
 - **What to use instead:** Use generic type parameters (`<T: Interface>`) for inputs, and
   `Box<dyn Interface>` when branches return different concrete types or when storing heterogeneous
