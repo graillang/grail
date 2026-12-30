@@ -487,15 +487,23 @@ From highest precedence to lowest (verified against `fn prec` in `compiler/nativ
   run time; when both operands are compile-time constants (e.g. `3u64 - 5u64`, `1u64 << 64`,
   `1 / 0`, `-128i8 / -1i8`, `BIG + BIG`), the trap is a compile error.
   `--overflow=wrap` is refused (E6133).
-- The compiler can prove a `u64` division or remainder safe from the divisor
-  alone: a nonzero literal, `d: u64 requires d != 0`, or a still-valid guard
-  such as `if d == 0 { return 0; } n / d`. The same proof applies to `/=` and
-  `%=`. It does not prove `(n + 1) / d` safe: the addition can still overflow.
-- A bound on a `u64` local can likewise prove a conversion to an 8-, 16-
-  or 32-bit integer safe. For example, after `if n > 255 { return 0; }`,
-  `n.u8()` cannot fail but `n.i8()` still can. Writes, mutable loans and
-  shadowing can invalidate the proof. Use an ordinary checked conversion;
-  no wrapping or extra assertion is needed.
+- The overflow, division/remainder, shift, and cast prover applies across all
+  eight integer widths (`u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`):
+  - For unsigned `/`, `%`, `/=`, `%=`, proving `d != 0` (nonzero literal,
+    `requires d != 0` / `d > 0`, or a live guard) discharges the trap.
+  - For signed `%` / `%=`, proving `d != 0` suffices (`MIN % -1 == 0`); for
+    signed `/` / `/=`, the prover requires both `d != 0` and proof that
+    `MIN / -1` is impossible (`d > 0`, `d < -1`, `d != -1`, `n >= 0`, or
+    `n > T::MIN`).
+  - For signed `+`, `-`, `*` (and compound `+=`, `-=`, `*=`), both the lower
+    bound (`>= T::MIN`) and upper bound (`<= T::MAX`) must be proved; for
+    narrow widths (`u8`/`u16`/`u32`/`i8`/`i16`/`i32`), type bounds and
+    width-checked witnesses apply.
+  - Bounds on any integer local can discharge checked conversions across
+    widths and signedness (e.g. `if i < 0 { return 0; } i.u64()` for signed
+    `i8`–`i64`, `if n > 255 { return 0; } n.u8()` for `u64`, or
+    `-128 <= x && x <= 127` for `x.i8()`). Writes, mutable loans and shadowing
+    invalidate prior bounds.
 - **Explicit wrapping:** built-in `x.wrap_add(y)`, `x.wrap_sub(y)`, `x.wrap_mul(y)`,
   `x.wrap_pow(y)`, truncating casts `x.wrap_u8()`..`x.wrap_i64()`, SIMD `.wrap_sum()`, and
   atomic `fetch_wrap_add` / `fetch_wrap_sub`.
@@ -1112,8 +1120,11 @@ fn main() {
   chains), unsigned `!= 0` / De Morgan `!(a || b)` and early-return guards, linear-offset and
   slice-length bindings (`j := i + 1`, `v[..k]`, `v[1..]`), `%` divisibility and `.is_finite()` /
   `.is_nan()` across multi-hop variable aliases, transitive inequality survival across overwrites,
-  wrap-safe constant self-updates (`i += 1`), inclusive/linear `for` ranges, `match` arms, and
-  `assert`s. Proved calls jump directly to a zero-overhead `<sym>.proved` entry; unproved calls keep
+  wrap-safe self-updates (`i += 1`, unsigned `j -= k` upper-bound preservation), `while` guards
+  with mixed comparison and non-atom conjuncts, binary-search midpoints (`lo + (hi - lo) / 2`,
+  `lo + ((hi - lo) >> 1)`, `(lo + hi) / 2`, split `half := (hi - lo) / 2; mid := lo + half`,
+  and `while lo <= hi` with `hi = mid - 1`), byte literals (`b'0'..=b'9'`), inclusive/linear
+  `for` ranges, braced and braceless `match` literal/range arms, and `assert`s. Proved calls jump directly to a zero-overhead `<sym>.proved` entry; unproved calls keep
   their runtime check. A call whose constant arguments violate a constant predicate (such as `f(0)`
   for `requires x > 0`) is a compile error; length-dependent predicates on a borrowed slice view are
   checked at run time unless the prover can fold the length.

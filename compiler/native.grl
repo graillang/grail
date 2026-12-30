@@ -18483,12 +18483,47 @@ fn pv_keyword(t: &[u8]) -> bool {
 }
 // The term at `at`, with the number of tokens it spans in `used`: a name, `name.len()` or a literal.
 // Empty text means the tokens there are not one this prover knows.
+fn pv_byte_lit_val(t: &[u8]) -> i64 {
+    if t.len() < 4 { return -1; }
+    b := t[2].u64();
+    if b == 92 {
+        if t.len() < 5 { return -1; }
+        e := t[3].u64();
+        if e == 110 { return 10; }
+        if e == 116 { return 9; }
+        if e == 114 { return 13; }
+        if e == 48 { return 0; }
+        if (e == 92) || (e == 39) || (e == 34) { return e.i64(); }
+        if e == 120 {
+            if (t.len() != 7) || !is_hex_digit(t[4].u64()) || !is_hex_digit(t[5].u64()) { return -1; }
+            return (hex(t[4].u64()) * 16 + hex(t[5].u64())).i64();
+        }
+        return -1;
+    }
+    if (t.len() != 4) || (127 < b) { return -1; }
+    return b.i64();
+}
+fn pv_i64_bytes(v: i64) -> []u8 {
+    if v >= 0 {
+        return decimal_bytes(v.u64());
+    }
+    mut out := copy_bytes("-");
+    push_bytes(&mut out, decimal_bytes((0 - v).u64()));
+    return out;
+}
 fn pv_term(c: &mut C, at: u64, used: &mut u64) -> []u8 {
     used.* = 1;
     if at >= c.toks.len() {
         return []u8();
     }
     k := kind_at(&mut c, at);
+    if k == 6 {
+        bv := pv_byte_lit_val(tok_text(&mut c, at));
+        if bv >= 0 {
+            return decimal_bytes(bv.u64());
+        }
+        return []u8();
+    }
     if (k == 2) || (k == 5) {
         t := tok_text(&mut c, at);
         if pv_literal(t) {
@@ -18509,6 +18544,12 @@ fn pv_term(c: &mut C, at: u64, used: &mut u64) -> []u8 {
             mut neg := copy_bytes("-");
             push_bytes(&mut neg, lit);
             used.* = 2;
+            if (at + 2 < c.toks.len()) && (kind_at(&mut c, at + 2) == 1) && (c.toks[at + 1].end == c.toks[at + 2].start) {
+                suf := tok_text(&mut c, at + 2);
+                if same(suf, "i8") || same(suf, "i16") || same(suf, "i32") || same(suf, "i64") {
+                    used.* = 3;
+                }
+            }
             return neg;
         }
         return []u8();
@@ -19464,6 +19505,429 @@ fn pv_term_narrow_upper(c: &mut C, t: &[u8]) -> i64 {
     if b == 16 { return 65535; }
     if b == 32 { return 4294967295; }
     return -1;
+}
+fn pv_int_bits_signed(c: &mut C, ty0: u64, bits_out: &mut u64, signed_out: &mut bool) -> bool {
+    if ty0 == 0 {
+        bits_out.* = 64;
+        signed_out.* = false;
+        return true;
+    }
+    ty := base_type(&mut c, ty0);
+    if ty == 0 {
+        bits_out.* = 64;
+        signed_out.* = false;
+        return true;
+    }
+    if ty_kind(&mut c, ty) == 18 {
+        bits_out.* = ty_arg(&mut c, ty);
+        signed_out.* = ty_mode(&mut c, ty) != 0;
+        return true;
+    }
+    return false;
+}
+fn pv_type_bounds(bits: u64, signed: bool, tmin: &mut i64, tmax: &mut i64) -> bool {
+    if !signed {
+        tmin.* = 0;
+        if bits == 8 { tmax.* = 255; return true; }
+        if bits == 16 { tmax.* = 65535; return true; }
+        if bits == 32 { tmax.* = 4294967295; return true; }
+        return false;
+    }
+    if bits == 8 { tmin.* = -128; tmax.* = 127; return true; }
+    if bits == 16 { tmin.* = -32768; tmax.* = 32767; return true; }
+    if bits == 32 { tmin.* = -2147483648; tmax.* = 2147483647; return true; }
+    return false;
+}
+fn pv_term_int_info(c: &mut C, t: &[u8], bits_out: &mut u64, signed_out: &mut bool) -> bool {
+    if pv_digits(t) || same(t, "u64::MAX") {
+        bits_out.* = 64;
+        signed_out.* = false;
+        return true;
+    }
+    if pv_signed_int(t) {
+        bits_out.* = 64;
+        signed_out.* = true;
+        return true;
+    }
+    mut n := pv_opaque_at(t);
+    if n == 0 { n = t.len(); }
+    if (4 < n) && (t[n - 4] == 46) && (t[n - 3] == 108) && (t[n - 2] == 101) && (t[n - 1] == 110) {
+        bits_out.* = 64;
+        signed_out.* = false;
+        return true;
+    }
+    segs := pv_split_segs(t[..n]);
+    if segs.len() == 0 { return false; }
+    mut base0 := []u8();
+    idx0 := pv_seg_split_idx(segs[0], &mut base0);
+    if base0.len() == 0 { return false; }
+    mut ty := NO_TYPE;
+    if (c.pv_synth_name.len() != 0) && same(base0, c.pv_synth_name) {
+        ty = c.pv_synth_ty;
+    } else {
+        l := find_local(&mut c, base0);
+        if l != 0 {
+            ty = local_ty(&mut c, l - 1);
+        } else if (c.pv_pred_func != 0) && (c.pv_pred_func <= c.funcs.len()) {
+            pf_idx := c.pv_pred_func - 1;
+            for pi in c.funcs[pf_idx].pnames.len() {
+                if same(c.funcs[pf_idx].pnames[pi], base0) && (pi < c.funcs[pf_idx].count) {
+                    ty = c.params[c.funcs[pf_idx].first + pi];
+                    break;
+                }
+            }
+        }
+    }
+    if ty == NO_TYPE { return false; }
+    mut dm := false;
+    if idx0 {
+        ty = pv_unwrap_seq_elem_ty(&mut c, ty, &mut dm);
+        if ty == NO_TYPE { return false; }
+    }
+    if segs.len() == 1 {
+        return pv_int_bits_signed(&mut c, ty, &mut bits_out, &mut signed_out);
+    }
+    for step in 1..segs.len() {
+        mut fbase := []u8();
+        has_idx := pv_seg_split_idx(segs[step], &mut fbase);
+        if fbase.len() == 0 { return false; }
+        if is_type_id(ty) && (ty_kind(&mut c, ty) == 7) { ty = ty_arg(&mut c, ty); }
+        ty = base_type(&mut c, ty);
+        if !is_type_id(ty) || (ty_kind(&mut c, ty) != 8) { return false; }
+        d := ty_arg(&mut c, ty);
+        idx := field_index(&mut c, d, fbase);
+        if idx == 0 { return false; }
+        ty = field_type(&mut c, ty, idx - 1);
+        if has_idx {
+            ty = pv_unwrap_seq_elem_ty(&mut c, ty, &mut dm);
+            if ty == NO_TYPE { return false; }
+        }
+    }
+    return pv_int_bits_signed(&mut c, ty, &mut bits_out, &mut signed_out);
+}
+fn pv_int_term(c: &mut C, t: &[u8]) -> bool {
+    mut b: u64 = 0;
+    mut s := false;
+    return pv_term_int_info(&mut c, t, &mut b, &mut s);
+}
+fn pv_witness_le_max(c: &mut C, y: &[u8], bits: u64, signed: bool) -> bool {
+    mut tmin: i64 = 0;
+    mut tmax: i64 = 0;
+    narrow := pv_type_bounds(bits, signed, &mut tmin, &mut tmax);
+    if pv_signed_int(y) {
+        v := pv_signed_val(y);
+        if narrow { return v <= tmax; }
+        if signed { return v <= pv_k_limit(); }
+        return v >= 0;
+    }
+    mut yb: u64 = 0;
+    mut ys := false;
+    if !pv_term_int_info(&mut c, y, &mut yb, &mut ys) {
+        return false;
+    }
+    if !signed {
+        return yb <= bits;
+    }
+    if ys { return yb <= bits; }
+    return yb < bits;
+}
+fn pv_witness_ge_min(c: &mut C, y: &[u8], bits: u64, signed: bool) -> bool {
+    mut tmin: i64 = 0;
+    mut tmax: i64 = 0;
+    narrow := pv_type_bounds(bits, signed, &mut tmin, &mut tmax);
+    if pv_signed_int(y) {
+        v := pv_signed_val(y);
+        if !signed { return v >= 0; }
+        if narrow { return v >= tmin; }
+        return v >= 0 - pv_k_limit();
+    }
+    mut yb: u64 = 0;
+    mut ys := false;
+    if !pv_term_int_info(&mut c, y, &mut yb, &mut ys) {
+        return false;
+    }
+    if !signed {
+        return !ys;
+    }
+    return !ys || (yb <= bits);
+}
+fn pv_term_bounds(c: &mut C, facts: &[Atom], t: &[u8], lo_ok: &mut bool, lo_out: &mut i64, hi_ok: &mut bool, hi_out: &mut i64) {
+    lo_ok.* = false;
+    lo_out.* = 0;
+    hi_ok.* = false;
+    hi_out.* = 0;
+    if pv_signed_int(t) {
+        v := pv_signed_val(t);
+        lo_ok.* = true;
+        lo_out.* = v;
+        hi_ok.* = true;
+        hi_out.* = v;
+        return;
+    }
+    mut terms := [][]u8();
+    terms.push([]u8());
+    ti := pv_term_index(&mut terms, t);
+    if ti == 999 { return; }
+    mut qi := 1;
+    while (qi < terms.len()) && (terms.len() < 48) {
+        cur := terms[qi].clone();
+        qi += 1;
+        if pv_signed_int(cur) { continue; }
+        for i in facts.len() {
+            r := facts[i].rel;
+            if (2 < r) || (facts[i].a.len() == 0) || (facts[i].b.len() == 0) { continue; }
+            if same(facts[i].a, cur) {
+                if pv_term_index(&mut terms, facts[i].b) == 999 { break; }
+            } else if same(facts[i].b, cur) {
+                if pv_term_index(&mut terms, facts[i].a) == 999 { break; }
+            }
+        }
+    }
+    mut efacts := []Atom();
+    copy_atoms(&facts, &mut efacts);
+    base_tn := terms.len();
+    for i in 1..base_tn {
+        if contains_text(terms[i], ".") {
+            pv_field_facts(&mut c, terms[i], &mut efacts);
+        }
+    }
+    for i in facts.len()..efacts.len() {
+        r := efacts[i].rel;
+        if (2 < r) || (efacts[i].a.len() == 0) || (efacts[i].b.len() == 0) { continue; }
+        if (pv_find_term(&terms, efacts[i].a) != 999) && (pv_find_term(&terms, efacts[i].b) == 999) {
+            _ := pv_term_index(&mut terms, efacts[i].b);
+        } else if (pv_find_term(&terms, efacts[i].b) != 999) && (pv_find_term(&terms, efacts[i].a) == 999) {
+            _ := pv_term_index(&mut terms, efacts[i].a);
+        }
+    }
+    n := terms.len();
+    // Forward edges: `x - y <= w` => edge `y -> x` weight `w`.
+    mut ef := []u64();
+    mut et := []u64();
+    mut ew := []i64();
+    for i in 1..n {
+        if pv_signed_int(terms[i]) {
+            v := pv_signed_val(terms[i]);
+            ef.push(0); et.push(i); ew.push(v);
+            ef.push(i); et.push(0); ew.push(0 - v);
+        } else {
+            mut ib: u64 = 0;
+            mut isig := false;
+            if pv_term_int_info(&mut c, terms[i], &mut ib, &mut isig) {
+                mut tmin: i64 = 0;
+                mut tmax: i64 = 0;
+                if pv_type_bounds(ib, isig, &mut tmin, &mut tmax) {
+                    ef.push(0); et.push(i); ew.push(tmax);
+                    ef.push(i); et.push(0); ew.push(0 - tmin);
+                } else if !isig {
+                    ef.push(i); et.push(0); ew.push(0);
+                }
+            }
+        }
+    }
+    for i in efacts.len() {
+        r := efacts[i].rel;
+        if (2 < r) || (efacts[i].a.len() == 0) || (efacts[i].b.len() == 0) { continue; }
+        xi := pv_find_term(&terms, efacts[i].a);
+        yi := pv_find_term(&terms, efacts[i].b);
+        if (xi == 999) || (yi == 999) { continue; }
+        mut w := efacts[i].k;
+        mut bad := 0;
+        if r == 0 {
+            w = pv_k_sum(w, 0.i64() - 1.i64(), &mut bad);
+        } else {
+            w = pv_k_sum(w, 0, &mut bad);
+        }
+        if bad != 0 { continue; }
+        ef.push(yi); et.push(xi); ew.push(w);
+        if r == 2 {
+            ef.push(xi); et.push(yi); ew.push(0 - w);
+        }
+    }
+    // Pass 1: from node 0 -> `d0[ti]` is upper bound on `t`.
+    mut d0 := []i64();
+    for _ in n { d0.push(pv_inf()); }
+    d0[0] = 0;
+    mut steps := efacts.len() * (n + 1) + n;
+    for _ in n {
+        mut changed := false;
+        steps += ef.len();
+        for e in ef.len() {
+            du := d0[ef[e]];
+            if du != pv_inf() {
+                mut bad := 0;
+                nd := pv_k_sum(du, ew[e], &mut bad);
+                if (bad == 0) && (nd < d0[et[e]]) {
+                    d0[et[e]] = nd;
+                    changed = true;
+                }
+            }
+        }
+        if !changed { break; }
+    }
+    mut neg0 := false;
+    for e in ef.len() {
+        du := d0[ef[e]];
+        if du != pv_inf() {
+            mut bad := 0;
+            nd := pv_k_sum(du, ew[e], &mut bad);
+            if (bad == 0) && (nd < d0[et[e]]) { neg0 = true; break; }
+        }
+    }
+    // Pass 2: from node `ti` -> `dt[0]` is upper bound on `0 - t`, so `t >= -dt[0]`.
+    mut dt := []i64();
+    for _ in n { dt.push(pv_inf()); }
+    dt[ti] = 0;
+    for _ in n {
+        mut changed := false;
+        steps += ef.len();
+        for e in ef.len() {
+            du := dt[ef[e]];
+            if du != pv_inf() {
+                mut bad := 0;
+                nd := pv_k_sum(du, ew[e], &mut bad);
+                if (bad == 0) && (nd < dt[et[e]]) {
+                    dt[et[e]] = nd;
+                    changed = true;
+                }
+            }
+        }
+        if !changed { break; }
+    }
+    mut negt := false;
+    for e in ef.len() {
+        du := dt[ef[e]];
+        if du != pv_inf() {
+            mut bad := 0;
+            nd := pv_k_sum(du, ew[e], &mut bad);
+            if (bad == 0) && (nd < dt[et[e]]) { negt = true; break; }
+        }
+    }
+    ab_charge(&mut c, AB_PROOF, steps);
+    lim := pv_k_limit();
+    if !neg0 && (d0[ti] != pv_inf()) && (d0[ti] <= lim) && (d0[ti] >= 0 - lim) {
+        hi_ok.* = true;
+        hi_out.* = d0[ti];
+    }
+    if !negt && (dt[0] != pv_inf()) && (dt[0] <= lim) && (dt[0] >= 0 - lim) {
+        lo_ok.* = true;
+        lo_out.* = 0 - dt[0];
+    }
+}
+// Whether `t + o` stays below `T::MAX` (for `o > 0`) or above `T::MIN` (for `o < 0`) via a witness term.
+fn pv_nw_ty(c: &mut C, facts: &[Atom], t: &[u8], o: i64, bits: u64, signed: bool) -> bool {
+    if o == 0 { return true; }
+    if !pv_int_term(&mut c, t) { return false; }
+    mut terms := [][]u8();
+    terms.push([]u8());
+    ti := pv_term_index(&mut terms, t);
+    if ti == 999 { return false; }
+    mut qi := 1;
+    while (qi < terms.len()) && (terms.len() < 48) {
+        cur := terms[qi].clone();
+        qi += 1;
+        if pv_signed_int(cur) { continue; }
+        for i in facts.len() {
+            r := facts[i].rel;
+            if (2 < r) || (facts[i].a.len() == 0) || (facts[i].b.len() == 0) { continue; }
+            if same(facts[i].a, cur) {
+                if pv_term_index(&mut terms, facts[i].b) == 999 { break; }
+            } else if same(facts[i].b, cur) {
+                if pv_term_index(&mut terms, facts[i].a) == 999 { break; }
+            }
+        }
+    }
+    mut efacts := []Atom();
+    copy_atoms(&facts, &mut efacts);
+    base_tn := terms.len();
+    for i in 1..base_tn {
+        if contains_text(terms[i], ".") {
+            pv_field_facts(&mut c, terms[i], &mut efacts);
+        }
+    }
+    for i in facts.len()..efacts.len() {
+        r := efacts[i].rel;
+        if (2 < r) || (efacts[i].a.len() == 0) || (efacts[i].b.len() == 0) { continue; }
+        if (pv_find_term(&terms, efacts[i].a) != 999) && (pv_find_term(&terms, efacts[i].b) == 999) {
+            _ := pv_term_index(&mut terms, efacts[i].b);
+        } else if (pv_find_term(&terms, efacts[i].b) != 999) && (pv_find_term(&terms, efacts[i].a) == 999) {
+            _ := pv_term_index(&mut terms, efacts[i].a);
+        }
+    }
+    n := terms.len();
+    mut ef := []u64();
+    mut et := []u64();
+    mut ew := []i64();
+    // For `o > 0`: reversed graph (`x -> y` weight `w` for `x - y <= w`) gives `dist[y] >= t - y`.
+    // For `o < 0`: forward graph (`y -> x` weight `w` for `x - y <= w`) gives `dist[y] >= y - t`.
+    rev := o > 0;
+    for i in 1..n {
+        if pv_signed_int(terms[i]) {
+            v := pv_signed_val(terms[i]);
+            if rev {
+                ef.push(i); et.push(0); ew.push(v);
+                ef.push(0); et.push(i); ew.push(0 - v);
+            } else {
+                ef.push(0); et.push(i); ew.push(v);
+                ef.push(i); et.push(0); ew.push(0 - v);
+            }
+        }
+    }
+    for i in efacts.len() {
+        r := efacts[i].rel;
+        if (2 < r) || (efacts[i].a.len() == 0) || (efacts[i].b.len() == 0) { continue; }
+        xi := pv_find_term(&terms, efacts[i].a);
+        yi := pv_find_term(&terms, efacts[i].b);
+        if (xi == 999) || (yi == 999) { continue; }
+        mut w := efacts[i].k;
+        mut bad := 0;
+        if r == 0 {
+            w = pv_k_sum(w, 0.i64() - 1.i64(), &mut bad);
+        } else {
+            w = pv_k_sum(w, 0, &mut bad);
+        }
+        if bad != 0 { continue; }
+        if rev {
+            ef.push(xi); et.push(yi); ew.push(w);
+            if r == 2 { ef.push(yi); et.push(xi); ew.push(0 - w); }
+        } else {
+            ef.push(yi); et.push(xi); ew.push(w);
+            if r == 2 { ef.push(xi); et.push(yi); ew.push(0 - w); }
+        }
+    }
+    mut dist := []i64();
+    for _ in n { dist.push(pv_inf()); }
+    dist[ti] = 0;
+    mut steps := efacts.len() * (n + 1) + n;
+    for _ in n {
+        mut changed := false;
+        steps += ef.len();
+        for e in ef.len() {
+            du := dist[ef[e]];
+            if du != pv_inf() {
+                mut bad := 0;
+                nd := pv_k_sum(du, ew[e], &mut bad);
+                if (bad == 0) && (nd < dist[et[e]]) {
+                    dist[et[e]] = nd;
+                    changed = true;
+                }
+            }
+        }
+        if !changed { break; }
+    }
+    ab_charge(&mut c, AB_PROOF, steps);
+    for i in 1..n {
+        if (i == ti) || (dist[i] == pv_inf()) { continue; }
+        y := terms[i].clone();
+        if o > 0 {
+            if !pv_witness_le_max(&mut c, y, bits, signed) { continue; }
+            if dist[i] <= 0 - o { return true; }
+        } else {
+            if !pv_witness_ge_min(&mut c, y, bits, signed) { continue; }
+            if dist[i] <= o { return true; }
+        }
+    }
+    return false;
 }
 fn pv_u64_term(c: &mut C, t: &[u8]) -> bool {
     return pv_term_unsigned_bits(&mut c, t) == 64;
@@ -23067,10 +23531,18 @@ fn pv_seed_params(c: &mut C, facts: &mut []Atom) {
     }
     for li in c.locals.len() {
         lty := local_ty(&mut c, li);
-        ub := pv_narrow_upper(&mut c, lty);
-        if ub >= 0 {
-            lname := c.locals[li].name.clone();
-            pv_add(&mut facts, 1, lname, decimal_bytes(ub.u64()), 0);
+        mut ib: u64 = 0;
+        mut isig := false;
+        if pv_int_bits_signed(&mut c, lty, &mut ib, &mut isig) {
+            mut tmin: i64 = 0;
+            mut tmax: i64 = 0;
+            if pv_type_bounds(ib, isig, &mut tmin, &mut tmax) {
+                lname := c.locals[li].name.clone();
+                pv_add(&mut facts, 1, lname.clone(), pv_i64_bytes(tmax), 0);
+                if isig {
+                    pv_add(&mut facts, 1, pv_i64_bytes(tmin), lname, 0);
+                }
+            }
         }
     }
     for i in c.cur_ppreds.len() {
@@ -25029,9 +25501,17 @@ fn pv_bind_bounds(c: &mut C, name: &[u8], lo0: u64, hi0: u64) {
     if lo >= hi { return; }
     nty := pv_name_ty(&mut c, name);
     if nty != NO_TYPE {
-        nub := pv_narrow_upper(&mut c, nty);
-        if nub >= 0 {
-            pv_add(&mut c.pv_facts, 1, name, decimal_bytes(nub.u64()), 0);
+        mut ib: u64 = 0;
+        mut isig := false;
+        if pv_int_bits_signed(&mut c, nty, &mut ib, &mut isig) {
+            mut tmin: i64 = 0;
+            mut tmax: i64 = 0;
+            if pv_type_bounds(ib, isig, &mut tmin, &mut tmax) {
+                pv_add(&mut c.pv_facts, 1, name, pv_i64_bytes(tmax), 0);
+                if isig {
+                    pv_add(&mut c.pv_facts, 1, pv_i64_bytes(tmin), name, 0);
+                }
+            }
         }
     }
     mut facts := []Atom();
@@ -25182,7 +25662,8 @@ fn pv_bind_bounds(c: &mut C, name: &[u8], lo0: u64, hi0: u64) {
         }
         return;
     }
-    // `mid := a + (b - a) / c` with constant `c >= 2` and `a < b`: `a <= mid < b`.
+    // `mid := a + (b - a) / c` (`c >= 2`) or `a + ((b - a) >> k)` (`1 <= k < 64`):
+    // under `a < b`: `a <= mid < b`; under `a <= b`: `a <= mid <= b`.
     add_mid := pv_find_top_op(&mut c, lo, hi, 43);
     if add_mid != 0 {
         at_m := pv_span_term(&mut c, lo, add_mid);
@@ -25191,11 +25672,19 @@ fn pv_bind_bounds(c: &mut C, name: &[u8], lo0: u64, hi0: u64) {
             mut rhi_m := hi;
             pv_strip_parens(&mut c, &mut rlo_m, &mut rhi_m);
             div_m := pv_find_top_op(&mut c, rlo_m, rhi_m, 47);
-            if div_m != 0 {
-                dt_m := pv_span_term(&mut c, div_m + 1, rhi_m);
-                if pv_digits(dt_m) && (pv_number(dt_m) >= 2) {
+            shr_m := if div_m != 0 { 0 } else { pv_find_top_op(&mut c, rlo_m, rhi_m, 272) };
+            op_m := if div_m != 0 { div_m } else { shr_m };
+            if op_m != 0 {
+                rhs_m := if div_m != 0 { op_m + 1 } else { op_m + 2 };
+                dt_m := pv_span_term(&mut c, rhs_m, rhi_m);
+                c_ok := if div_m != 0 {
+                    pv_digits(dt_m) && (pv_number(dt_m) >= 2)
+                } else {
+                    pv_digits(dt_m) && (pv_number(dt_m) >= 1) && (pv_number(dt_m) < 64)
+                };
+                if c_ok {
                     mut dlo := rlo_m;
-                    mut dhi := div_m;
+                    mut dhi := op_m;
                     pv_strip_parens(&mut c, &mut dlo, &mut dhi);
                     sub_m := pv_find_top_op(&mut c, dlo, dhi, 45);
                     if sub_m != 0 {
@@ -25207,8 +25696,111 @@ fn pv_bind_bounds(c: &mut C, name: &[u8], lo0: u64, hi0: u64) {
                                 pv_add(&mut c.pv_facts, 0, name, bt_m, 0);
                                 return;
                             }
+                            if pv_implies_c(&mut c, &facts, 1, at_m, bt_m, 0) {
+                                pv_add(&mut c.pv_facts, 1, at_m, name, 0);
+                                pv_add(&mut c.pv_facts, 1, name, bt_m, 0);
+                                return;
+                            }
                         }
                     }
+                }
+            }
+        }
+    }
+    // `mid := (a + b) / c` (`c >= 2`) or `(a + b) >> k` (`1 <= k < 64`):
+    // under `a < b`: `mid < b` (and `a <= mid` when `c == 2` / `k == 1`); under `a <= b`: `mid <= b` (and `a <= mid`).
+    mdiv := pv_find_top_op(&mut c, lo, hi, 47);
+    mshr := if mdiv != 0 { 0 } else { pv_find_top_op(&mut c, lo, hi, 272) };
+    mop := if mdiv != 0 { mdiv } else { mshr };
+    if mop != 0 {
+        mrhs := if mdiv != 0 { mop + 1 } else { mop + 2 };
+        mdt := pv_span_term(&mut c, mrhs, hi);
+        mc_ok := if mdiv != 0 {
+            pv_digits(mdt) && (pv_number(mdt) >= 2)
+        } else {
+            pv_digits(mdt) && (pv_number(mdt) >= 1) && (pv_number(mdt) < 64)
+        };
+        if mc_ok {
+            is_half := if mdiv != 0 { pv_number(mdt) == 2 } else { pv_number(mdt) == 1 };
+            mut slo := lo;
+            mut shi := mop;
+            pv_strip_parens(&mut c, &mut slo, &mut shi);
+            madd := pv_find_top_op(&mut c, slo, shi, 43);
+            if madd != 0 {
+                ma := pv_span_term(&mut c, slo, madd);
+                mb := pv_span_term(&mut c, madd + 1, shi);
+                if (ma.len() != 0) && (mb.len() != 0) && pv_unsigned_term(&mut c, ma) && pv_unsigned_term(&mut c, mb) && !same(ma, name) && !same(mb, name) {
+                    if pv_implies_c(&mut c, &facts, 0, ma, mb, 0) {
+                        if is_half { pv_add(&mut c.pv_facts, 1, ma, name, 0); }
+                        pv_add(&mut c.pv_facts, 0, name, mb, 0);
+                        return;
+                    }
+                    if pv_implies_c(&mut c, &facts, 0, mb, ma, 0) {
+                        if is_half { pv_add(&mut c.pv_facts, 1, mb, name, 0); }
+                        pv_add(&mut c.pv_facts, 0, name, ma, 0);
+                        return;
+                    }
+                    if pv_implies_c(&mut c, &facts, 1, ma, mb, 0) {
+                        if is_half { pv_add(&mut c.pv_facts, 1, ma, name, 0); }
+                        pv_add(&mut c.pv_facts, 1, name, mb, 0);
+                        return;
+                    }
+                    if pv_implies_c(&mut c, &facts, 1, mb, ma, 0) {
+                        if is_half { pv_add(&mut c.pv_facts, 1, mb, name, 0); }
+                        pv_add(&mut c.pv_facts, 1, name, ma, 0);
+                        return;
+                    }
+                }
+            }
+            // `half := (b - a) / c` (`c >= 2`) or `(b - a) >> k` (`1 <= k < 64`):
+            // under `a < b`: `a + half < b`; under `a <= b`: `a + half <= b`.
+            msub := pv_find_top_op(&mut c, slo, shi, 45);
+            if msub != 0 {
+                sb := pv_span_term(&mut c, slo, msub);
+                sa := pv_span_term(&mut c, msub + 1, shi);
+                if (sb.len() != 0) && (sa.len() != 0) && pv_unsigned_term(&mut c, sb) && pv_unsigned_term(&mut c, sa)
+                    && !same(sb, name) && !same(sa, name) && !same(sa, sb) {
+                    if pv_implies_c(&mut c, &facts, 0, sa, sb, 0) {
+                        lf := LinFact { vars: [][]u8[sa.clone(), name.to_vec(), sb.clone()], coefs: []i64[1, 1, -1], rhs: -1 };
+                        pv_lin_push(&mut c.pv_lin, &lf);
+                        pv_add(&mut c.pv_facts, 0, name, sb, 0);
+                        return;
+                    }
+                    if pv_implies_c(&mut c, &facts, 1, sa, sb, 0) {
+                        lf := LinFact { vars: [][]u8[sa.clone(), name.to_vec(), sb.clone()], coefs: []i64[1, 1, -1], rhs: 0 };
+                        pv_lin_push(&mut c.pv_lin, &lf);
+                        pv_add(&mut c.pv_facts, 1, name, sb, 0);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    // `mid := a + half` (or `half + a`) where `c.pv_lin` knows `a + half < b` (or `<= b`):
+    // emit `a <= mid` and `mid < b` (or `mid <= b`).
+    if add_mid != 0 {
+        la := pv_span_term(&mut c, lo, add_mid);
+        ra := pv_span_term(&mut c, add_mid + 1, hi);
+        if (la.len() != 0) && (ra.len() != 0) && pv_unsigned_term(&mut c, la) && pv_unsigned_term(&mut c, ra)
+            && !same(la, name) && !same(ra, name) {
+            nlin := c.pv_lin.len();
+            for li in nlin {
+                mut ub_b := []u8();
+                mut l_rhs: i64 = 1;
+                if (c.pv_lin[li].vars.len() == 3) && (c.pv_lin[li].coefs[0] == 1) && (c.pv_lin[li].coefs[1] == 1) && (c.pv_lin[li].coefs[2] == -1) && (c.pv_lin[li].rhs <= 0)
+                    && ((same(c.pv_lin[li].vars[0], la) && same(c.pv_lin[li].vars[1], ra)) || (same(c.pv_lin[li].vars[0], ra) && same(c.pv_lin[li].vars[1], la))) {
+                    ub_b = c.pv_lin[li].vars[2].clone();
+                    l_rhs = c.pv_lin[li].rhs;
+                }
+                if (ub_b.len() != 0) && !same(ub_b, name) && pv_unsigned_term(&mut c, ub_b) {
+                    pv_add(&mut c.pv_facts, 1, la, name, 0);
+                    pv_add(&mut c.pv_facts, 1, ra, name, 0);
+                    if l_rhs <= -1 {
+                        pv_add(&mut c.pv_facts, 0, name, ub_b, 0);
+                    } else {
+                        pv_add(&mut c.pv_facts, 1, name, ub_b, 0);
+                    }
+                    return;
                 }
             }
         }
@@ -25820,47 +26412,134 @@ fn vd_hole_source(c: &mut C) -> u64 {
 // Prove it at that operand, *after* any writes by the left operand. Never use
 // a fact about a prefix of a larger expression, or assume a method named len
 // measures a sequence. Sized/signed arithmetic has separate narrowing checks.
-fn pv_nonzero_divisor(c: &mut C, lo0: u64, hi0: u64) -> bool {
-    mut lo := lo0;
-    mut hi := hi0;
-    pv_strip_parens(&mut c, &mut lo, &mut hi);
-    if lo >= hi {
-        return false;
-    }
-    c.vd_at = lo;
-    if (hi == lo + 1) && (kind_at(&mut c, lo) == 2) {
-        lit := tok_text(&mut c, lo);
-        positive := validate::positive_literal(&c.toks, &c.src, lo);
-        return (literal_value(&mut c, lit) != 0) && vd_count(&mut c, 2, positive);
-    }
-    if (c.raw != 0) || !pv_ir_live(&c) {
-        return false;
-    }
-    term := pv_span_term(&mut c, lo, hi);
-    if (term.len() == 0) || !pv_u64_term(&mut c, term) {
-        return false;
-    }
-    mut facts := []Atom();
-    pv_ir_read(&mut c, &mut facts);
-    if contains_text(term, ".") {
-        pv_field_facts(&mut c, term, &mut facts);
-    }
-    if !pv_holds_c(&mut c, &facts, 6, term, "0", 0) && !pv_holds_c(&mut c, &facts, 0, "0", term, 0) {
-        return false;
-    }
-    if !vd_fits(&mut c) { return vd_count(&mut c, 2, false); }
+fn pv_vd_terms(c: &mut C, lo: u64, x: &[u8], rel: u64, y: &[u8]) -> bool {
+    if !vd_fits(&mut c) { return false; }
     if (lo == 2) && (diag_offset(&c) != 0) {
         src := vd_hole_source(&mut c);
         if src != 0 {
             i := src - 1;
-            ok := validate::terms_ok(&c.file_cache_toks[i], &c.file_cache_src[i], &c.file_cache_braces[i], hole_site(&c).outer - 1, term, 6, "0", 0, false, c.contracts_mode == 0)
-                || validate::terms_ok(&c.file_cache_toks[i], &c.file_cache_src[i], &c.file_cache_braces[i], hole_site(&c).outer - 1, "0", 0, term, 0, false, c.contracts_mode == 0);
-            return vd_count(&mut c, 2, ok);
+            return validate::terms_ok(&c.file_cache_toks[i], &c.file_cache_src[i], &c.file_cache_braces[i], hole_site(&c).outer - 1, x, rel, y, 0, false, c.contracts_mode == 0);
         }
     }
-    valid := validate::terms_ok(&c.toks, &c.src, &c.brace_match, lo, term, 6, "0", 0, false, c.contracts_mode == 0)
-        || validate::terms_ok(&c.toks, &c.src, &c.brace_match, lo, "0", 0, term, 0, false, c.contracts_mode == 0);
-    return vd_count(&mut c, 2, valid);
+    return validate::terms_ok(&c.toks, &c.src, &c.brace_match, lo, x, rel, y, 0, false, c.contracts_mode == 0);
+}
+fn pv_nonzero_divisor(c: &mut C, lo0: u64, hi0: u64) -> bool {
+    return pv_div_proof(&mut c, 47, 0, 0, lo0, hi0, 64, false) != 0;
+}
+// Returns bitmask: bit 0 = divisor != 0 proved; bit 1 = signed MIN/-1 impossible (always set for unsigned).
+// For signed `/`, returns 3 only when BOTH hold (else 0). For signed `%`, may return 1 (nz only) or 3.
+fn pv_div_proof(c: &mut C, op: u64, llo0: u64, lhi0: u64, rlo0: u64, rhi0: u64, bits: u64, signed: bool) -> u64 {
+    mut lo := rlo0;
+    mut hi := rhi0;
+    pv_strip_parens(&mut c, &mut lo, &mut hi);
+    if lo >= hi { return 0; }
+    c.vd_at = lo;
+    // Literal divisor fast path (including suffixed literals, byte literals, and negative literals).
+    mut lit_ok := false;
+    mut lit_val: i64 = 0;
+    if (hi == lo + 1) && (kind_at(&mut c, lo) == 2) {
+        lit := tok_text(&mut c, lo);
+        positive := validate::positive_literal(&c.toks, &c.src, lo);
+        if (literal_value(&mut c, lit) != 0) && vd_count(&mut c, 2, positive) {
+            return 3;
+        }
+        return 0;
+    }
+    if (hi == lo + 1) && (kind_at(&mut c, lo) == 6) {
+        bv := pv_byte_lit_val(tok_text(&mut c, lo));
+        positive := validate::positive_literal(&c.toks, &c.src, lo);
+        if (bv > 0) && vd_count(&mut c, 2, positive) { return 3; }
+        return 0;
+    }
+    if (hi == lo + 2) && (kind_at(&mut c, lo) == 2) && (kind_at(&mut c, lo + 1) == 1) && (c.toks[lo].end == c.toks[lo + 1].start) {
+        lit := tok_text(&mut c, lo);
+        positive := validate::positive_literal(&c.toks, &c.src, lo);
+        if (literal_value(&mut c, lit) != 0) && vd_count(&mut c, 2, positive) {
+            return 3;
+        }
+        return 0;
+    }
+    if signed && (kind_at(&mut c, lo) == 45) && ((hi == lo + 2) || ((hi == lo + 3) && (kind_at(&mut c, lo + 2) == 1) && (c.toks[lo + 1].end == c.toks[lo + 2].start))) && (kind_at(&mut c, lo + 1) == 2) {
+        lit := tok_text(&mut c, lo + 1);
+        positive := validate::positive_literal(&c.toks, &c.src, lo + 1);
+        lv := literal_value(&mut c, lit);
+        if (lv != 0) && vd_count(&mut c, 2, positive) {
+            lit_ok = true;
+            lit_val = if lv == 1 { -1 } else { -2 };
+        } else {
+            return 0;
+        }
+    }
+    if (c.raw != 0) || !pv_ir_live(&c) {
+        return 0;
+    }
+    mut facts := []Atom();
+    pv_ir_read(&mut c, &mut facts);
+    mut nz_ok := lit_ok;
+    mut d_gt_0 := false;
+    mut d_lt_neg1 := lit_ok && (lit_val != -1);
+    mut d_ne_neg1 := lit_ok && (lit_val != -1);
+    mut term := []u8();
+    if !lit_ok {
+        term = pv_span_term(&mut c, lo, hi);
+        if (term.len() == 0) || !pv_int_term(&mut c, term) {
+            return 0;
+        }
+        if contains_text(term, ".") {
+            pv_field_facts(&mut c, term, &mut facts);
+        }
+        if pv_holds_c(&mut c, &facts, 0, "0", term, 0) && pv_vd_terms(&mut c, lo, "0", 0, term) {
+            nz_ok = true;
+            d_gt_0 = true;
+        } else if pv_holds_c(&mut c, &facts, 6, term, "0", 0) && pv_vd_terms(&mut c, lo, term, 6, "0") {
+            nz_ok = true;
+        } else if signed && pv_holds_c(&mut c, &facts, 0, term, "0", 0) && pv_vd_terms(&mut c, lo, term, 0, "0") {
+            nz_ok = true;
+        }
+        if !vd_count(&mut c, 2, nz_ok) {
+            return 0;
+        }
+    }
+    if !signed {
+        return 3;
+    }
+    mut no_ovf := d_gt_0 || d_lt_neg1 || d_ne_neg1;
+    if !no_ovf && (term.len() != 0) {
+        if pv_holds_c(&mut c, &facts, 0, term, "-1", 0) && pv_vd_terms(&mut c, lo, term, 0, "-1") {
+            no_ovf = true;
+        } else if pv_holds_c(&mut c, &facts, 6, term, "-1", 0) && pv_vd_terms(&mut c, lo, term, 6, "-1") {
+            no_ovf = true;
+        }
+    }
+    if !no_ovf && (lhi0 > llo0) {
+        mut llo := llo0;
+        mut lhi := lhi0;
+        pv_strip_parens(&mut c, &mut llo, &mut lhi);
+        nterm := pv_span_term(&mut c, llo, lhi);
+        if (nterm.len() != 0) && pv_int_term(&mut c, nterm) {
+            if contains_text(nterm, ".") {
+                pv_field_facts(&mut c, nterm, &mut facts);
+            }
+            if pv_holds_c(&mut c, &facts, 1, "0", nterm, 0) && pv_vd_terms(&mut c, lo, "0", 1, nterm) {
+                no_ovf = true;
+            } else {
+                mut tmin: i64 = 0;
+                mut tmax: i64 = 0;
+                if pv_type_bounds(bits, true, &mut tmin, &mut tmax) {
+                    mb := pv_i64_bytes(tmin);
+                    if pv_holds_c(&mut c, &facts, 0, mb, nterm, 0) && pv_vd_terms(&mut c, lo, mb, 0, nterm) {
+                        no_ovf = true;
+                    }
+                }
+            }
+        }
+    }
+    if op == 47 {
+        if !no_ovf { return 0; }
+        return 3;
+    }
+    if no_ovf { return 3; }
+    return 1;
 }
 fn pv_shift_ok(c: &mut C, lo0: u64, hi0: u64, bits: u64) -> bool {
     mut lo := lo0;
@@ -25913,7 +26592,7 @@ fn pv_local_relation(c: &mut C, lo: u64, rel: u64, bound: &[u8]) -> bool {
         return false;
     }
     term := pv_span_term(&mut c, lo, lo + 1);
-    if (term.len() == 0) || !pv_u64_term(&mut c, term) {
+    if (term.len() == 0) || !pv_int_term(&mut c, term) {
         return false;
     }
     mut facts := []Atom();
@@ -25921,27 +26600,66 @@ fn pv_local_relation(c: &mut C, lo: u64, rel: u64, bound: &[u8]) -> bool {
     if !pv_holds_c(&mut c, &facts, rel, term, bound, 0) {
         return false;
     }
-    if !vd_fits(&mut c) { return vd_count(&mut c, 2, false); }
-    if (lo == 2) && (diag_offset(&c) != 0) {
-        src := vd_hole_source(&mut c);
-        if src != 0 {
-            i := src - 1;
-            ok := validate::terms_ok(&c.file_cache_toks[i], &c.file_cache_src[i], &c.file_cache_braces[i], hole_site(&c).outer - 1, term, rel, bound, 0, false, c.contracts_mode == 0);
-            return vd_count(&mut c, 2, ok);
-        }
-    }
-    valid := validate::terms_ok(&c.toks, &c.src, &c.brace_match, lo, term, rel, bound, 0, false, c.contracts_mode == 0);
+    valid := pv_vd_terms(&mut c, lo, term, rel, bound);
     return vd_count(&mut c, 2, valid);
 }
-// Both checked representations are word-sized and agree whenever the u64
-// is in range. Only ask about cutoffs the two integer solvers can express.
-fn pv_fits_cast(c: &mut C, lo: u64, hi: u64, to: u64) -> bool {
-    bits := to & 255;
-    if (bits > 32) || (bits == 0) || (hi != lo + 1) || (kind_at(&mut c, lo) != 1) { return false; }
-    width := bits - ((to / 256) & 1);
-    limit := decimal_bytes(1 << width);
+fn pv_local_ge(c: &mut C, lo: u64, lower: &[u8]) -> bool {
+    if (c.raw != 0) || !pv_ir_live(&c) || (kind_at(&mut c, lo) != 1) {
+        return false;
+    }
+    term := pv_span_term(&mut c, lo, lo + 1);
+    if (term.len() == 0) || !pv_int_term(&mut c, term) {
+        return false;
+    }
+    mut facts := []Atom();
+    pv_ir_read(&mut c, &mut facts);
+    if !pv_holds_c(&mut c, &facts, 1, lower, term, 0) {
+        return false;
+    }
+    valid := pv_vd_terms(&mut c, lo, lower, 1, term);
+    return vd_count(&mut c, 2, valid);
+}
+// All checked integer casts (unsigned and signed, all 8 widths) hold values in 64-bit
+// canonical zero-/sign-extended slots; when the source is proved to fit in the target
+// range, the slot value is already exact without any runtime range check.
+fn pv_fits_cast(c: &mut C, lo0: u64, hi0: u64, from: u64, to: u64) -> bool {
+    mut lo := lo0;
+    mut hi := hi0;
+    pv_strip_parens(&mut c, &mut lo, &mut hi);
+    if (hi != lo + 1) || (kind_at(&mut c, lo) != 1) { return false; }
+    fb := from & 255;
+    fs := (from / 256) & 1;
+    tb := to & 255;
+    ts := (to / 256) & 1;
+    if (tb == 0) || (fb == 0) { return false; }
     c.vd_at = lo;
-    return pv_local_relation(&mut c, lo, 0, limit);
+    if fs == 0 {
+        // Unsigned source: lower bound >= 0 is automatic.
+        if ts == 0 {
+            if fb <= tb { return true; }
+            if tb > 32 { return false; }
+            return pv_local_relation(&mut c, lo, 0, decimal_bytes(1 << tb));
+        }
+        // Unsigned -> signed: need x < 2^(tb-1).
+        if tb < 64 {
+            return pv_local_relation(&mut c, lo, 0, decimal_bytes(1 << (tb - 1)));
+        }
+        return pv_local_relation(&mut c, lo, 1, "4611686018427387903");
+    }
+    // Signed source:
+    if ts == 0 {
+        // Signed -> unsigned: MUST prove 0 <= x; if narrowing (fb > tb), also x < 2^tb.
+        if !pv_local_ge(&mut c, lo, "0") { return false; }
+        if fb <= tb { return true; }
+        if tb > 32 { return false; }
+        return pv_local_relation(&mut c, lo, 0, decimal_bytes(1 << tb));
+    }
+    // Signed -> narrower signed: MUST prove -2^(tb-1) <= x < 2^(tb-1).
+    if fb <= tb { return true; }
+    if tb > 32 { return false; }
+    half: i64 = (1 << (tb - 1)).i64();
+    return pv_local_ge(&mut c, lo, pv_i64_bytes(0 - half))
+        && pv_local_relation(&mut c, lo, 0, decimal_bytes(1 << (tb - 1)));
 }
 // An addition or a subtraction the facts show cannot overflow: `hi - lo` with `lo <= hi` (which is
 // also `i - 1` with `1 <= i`), and `t + c` with a literal `c` under `NW+` (pv_nw). Both operands must
@@ -25949,21 +26667,28 @@ fn pv_fits_cast(c: &mut C, lo: u64, hi: u64, to: u64) -> bool {
 // (`a - b - c`) or a product proves nothing here. A proved operation has no overflow check in any
 // build and is no failure of its function; `--verify-facts` emits the check anyway (`binary`).
 fn pv_arith_proof(c: &mut C, k: u64, lstart: u64, rstart: u64, rend: u64) {
+    pv_arith_proof_ty(&mut c, k, lstart, rstart, rend, 64, false);
+}
+fn pv_arith_proof_ty(c: &mut C, k: u64, lstart: u64, rstart: u64, rend: u64, bits: u64, signed: bool) {
     c.pv_arith_ok = 0;
     if (rstart == 0) || (rstart <= lstart) {
         return;
     }
-    pv_arith_spans(&mut c, k, lstart, rstart - 1, rstart, rend);
+    pv_arith_spans_ty(&mut c, k, lstart, rstart - 1, rstart, rend, bits, signed);
     return;
+}
+fn pv_arith_spans(c: &mut C, k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64) {
+    pv_arith_spans_ty(&mut c, k, llo, lhi, rlo, rhi, 64, false);
 }
 // The same proof over two operand spans that need not be adjacent: `x op= e` names its left
 // operand before the operator and its right after it, with the `=` between.
-fn pv_arith_spans(c: &mut C, k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64) {
-    pv_arith_claim(&mut c, k, llo, lhi, rlo, rhi);
+fn pv_arith_spans_ty(c: &mut C, k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64, bits: u64, signed: bool) {
+    if (bits == 64) && !signed {
+        pv_arith_claim(&mut c, k, llo, lhi, rlo, rhi);
+    } else {
+        pv_arith_claim_ty(&mut c, k, llo, lhi, rlo, rhi, bits, signed);
+    }
     if c.pv_arith_ok != 0 {
-        // Only unsigned operands reach a claim (pv_u64_term, the interval reading's u64 terms).
-        // The facts must hold where the operation starts, before its own operands (a compound
-        // assignment's target is one) are written.
         c.vd_at = llo;
         mut vok := false;
         if vd_fits(&mut c) {
@@ -25974,16 +26699,166 @@ fn pv_arith_spans(c: &mut C, k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64) {
             lcert := types::replace(&mut c.pv_lin_cert, validate::lin_cert_empty());
             if outer != 0 {
                 i := outer - 1;
-                vok = validate::arith_ok(&c.toks, &c.src, &c.brace_match, llo, k, llo, lhi, rlo, rhi, c.contracts_mode == 0,
+                vok = validate::arith_ok(&c.toks, &c.src, &c.brace_match, llo, k, llo, lhi, rlo, rhi, bits, signed, c.contracts_mode == 0,
                     &c.file_cache_toks[i], &c.file_cache_src[i], &c.file_cache_braces[i], hole_site(&c).outer - 1, &lcert);
             } else {
-                vok = validate::arith_ok(&c.toks, &c.src, &c.brace_match, llo, k, llo, lhi, rlo, rhi, c.contracts_mode == 0,
+                vok = validate::arith_ok(&c.toks, &c.src, &c.brace_match, llo, k, llo, lhi, rlo, rhi, bits, signed, c.contracts_mode == 0,
                     &c.toks, &c.src, &c.brace_match, llo, &lcert);
             }
         }
         c.pv_arith_ok = vd_count(&mut c, 2, vok).u64();
     }
     return;
+}
+fn pv_arith_claim_ty(c: &mut C, k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64, bits: u64, signed: bool) {
+    c.pv_arith_ok = 0;
+    if !pv_ir_live(&c) || (lhi <= llo) || (rhi <= rlo) {
+        return;
+    }
+    left := pv_span_term(&mut c, llo, lhi);
+    right := pv_span_term(&mut c, rlo, rhi);
+    if (left.len() == 0) || (right.len() == 0) {
+        return;
+    }
+    if !pv_int_term(&mut c, left) || !pv_int_term(&mut c, right) {
+        return;
+    }
+    mut facts := []Atom();
+    pv_ir_read(&mut c, &mut facts);
+    if contains_text(left, ".") { pv_field_facts(&mut c, left, &mut facts); }
+    if contains_text(right, ".") { pv_field_facts(&mut c, right, &mut facts); }
+    mut tmin: i64 = 0;
+    mut tmax: i64 = 0;
+    narrow := pv_type_bounds(bits, signed, &mut tmin, &mut tmax);
+    mut la_ok := false;
+    mut la: i64 = 0;
+    mut ha_ok := false;
+    mut ha: i64 = 0;
+    mut lb_ok := false;
+    mut lb: i64 = 0;
+    mut hb_ok := false;
+    mut hb: i64 = 0;
+    pv_term_bounds(&mut c, &facts, left, &mut la_ok, &mut la, &mut ha_ok, &mut ha);
+    pv_term_bounds(&mut c, &facts, right, &mut lb_ok, &mut lb, &mut hb_ok, &mut hb);
+    if !signed {
+        // Narrow unsigned (u8, u16, u32): exact range [0, tmax].
+        if !narrow { return; }
+        if k == 45 {
+            if pv_holds_c(&mut c, &facts, 1, right, left, 0) || (la_ok && hb_ok && (hb <= la)) {
+                c.pv_arith_ok = 1;
+            }
+            return;
+        }
+        if k == 43 {
+            if ha_ok && hb_ok && (ha >= 0) && (hb >= 0) && (ha + hb <= tmax) {
+                c.pv_arith_ok = 1;
+                return;
+            }
+            if pv_digits(right) && !pv_digits(left) && pv_nw_ty(&mut c, &facts, left, pv_number(right), bits, false) {
+                c.pv_arith_ok = 1;
+                return;
+            }
+            if pv_digits(left) && !pv_digits(right) && pv_nw_ty(&mut c, &facts, right, pv_number(left), bits, false) {
+                c.pv_arith_ok = 1;
+                return;
+            }
+            return;
+        }
+        if k == 42 {
+            if ha_ok && hb_ok && (ha >= 0) && (hb >= 0) && ((hb == 0) || (ha <= tmax / hb)) {
+                c.pv_arith_ok = 1;
+            }
+            return;
+        }
+        return;
+    }
+    // Signed integer (i8, i16, i32, i64): MUST prove BOTH lower (>= T::MIN) AND upper (<= T::MAX).
+    half_lim: i64 = pv_k_limit() / 2;
+    if k == 43 {
+        mut lo_safe := (la_ok && (la >= 0)) || (lb_ok && (lb >= 0));
+        if !lo_safe && la_ok && lb_ok {
+            if narrow {
+                if la + lb >= tmin { lo_safe = true; }
+            } else {
+                if (la >= 0 - half_lim) && (lb >= 0 - half_lim) { lo_safe = true; }
+            }
+        }
+        if !lo_safe && pv_signed_int(right) && !pv_signed_int(left) {
+            rv := pv_signed_val(right);
+            if (rv < 0) && pv_nw_ty(&mut c, &facts, left, rv, bits, true) { lo_safe = true; }
+        }
+        if !lo_safe && pv_signed_int(left) && !pv_signed_int(right) {
+            lv := pv_signed_val(left);
+            if (lv < 0) && pv_nw_ty(&mut c, &facts, right, lv, bits, true) { lo_safe = true; }
+        }
+        mut hi_safe := (ha_ok && (ha <= 0)) || (hb_ok && (hb <= 0));
+        if !hi_safe && ha_ok && hb_ok {
+            if narrow {
+                if ha + hb <= tmax { hi_safe = true; }
+            } else {
+                if (ha <= half_lim) && (hb <= half_lim) { hi_safe = true; }
+            }
+        }
+        if !hi_safe && pv_signed_int(right) && !pv_signed_int(left) {
+            rv := pv_signed_val(right);
+            if (rv > 0) && pv_nw_ty(&mut c, &facts, left, rv, bits, true) { hi_safe = true; }
+        }
+        if !hi_safe && pv_signed_int(left) && !pv_signed_int(right) {
+            lv := pv_signed_val(left);
+            if (lv > 0) && pv_nw_ty(&mut c, &facts, right, lv, bits, true) { hi_safe = true; }
+        }
+        if lo_safe && hi_safe { c.pv_arith_ok = 1; }
+        return;
+    }
+    if k == 45 {
+        mut lo_safe := (hb_ok && (hb <= 0)) || pv_holds_c(&mut c, &facts, 1, right, left, 0);
+        if !lo_safe && la_ok && hb_ok {
+            if narrow {
+                if la - hb >= tmin { lo_safe = true; }
+            } else {
+                if (la >= 0 - half_lim) && (hb <= half_lim) { lo_safe = true; }
+            }
+        }
+        if !lo_safe && pv_signed_int(right) && !pv_signed_int(left) {
+            rv := pv_signed_val(right);
+            if (rv > 0) && pv_nw_ty(&mut c, &facts, left, 0 - rv, bits, true) { lo_safe = true; }
+        }
+        mut hi_safe := (lb_ok && (lb >= 0)) || pv_holds_c(&mut c, &facts, 1, left, right, 0);
+        if !hi_safe && ha_ok && lb_ok {
+            if narrow {
+                if ha - lb <= tmax { hi_safe = true; }
+            } else {
+                if (ha <= half_lim) && (lb >= 0 - half_lim) { hi_safe = true; }
+            }
+        }
+        if !hi_safe && pv_signed_int(right) && !pv_signed_int(left) {
+            rv := pv_signed_val(right);
+            if (rv < 0) && pv_nw_ty(&mut c, &facts, left, 0 - rv, bits, true) { hi_safe = true; }
+        }
+        if lo_safe && hi_safe { c.pv_arith_ok = 1; }
+        return;
+    }
+    if k == 42 {
+        mul_cap: i64 = 2147483647;
+        mul_min: i64 = -2147483648;
+        if la_ok && ha_ok && lb_ok && hb_ok
+            && (la >= mul_min) && (ha <= mul_cap) && (lb >= mul_min) && (hb <= mul_cap) {
+            if !narrow {
+                // Any product of values in [-2^31, 2^31-1] lies in [-2^62, 2^62] subset [i64::MIN, i64::MAX].
+                c.pv_arith_ok = 1;
+                return;
+            }
+            p1 := la * lb;
+            p2 := la * hb;
+            p3 := ha * lb;
+            p4 := ha * hb;
+            if (p1 >= tmin) && (p1 <= tmax) && (p2 >= tmin) && (p2 <= tmax)
+                && (p3 >= tmin) && (p3 <= tmax) && (p4 >= tmin) && (p4 <= tmax) {
+                c.pv_arith_ok = 1;
+            }
+        }
+        return;
+    }
 }
 fn pv_arith_claim(c: &mut C, k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64) {
     c.pv_arith_ok = 0;
@@ -26076,6 +26951,21 @@ fn pv_arith_claim(c: &mut C, k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64) {
         }
         if pv_digits(left) && !pv_digits(right) {
             ok = pv_nw(&mut c, &facts, right, pv_number(left));
+        }
+        if !ok && (k == 43) {
+            // `a + h <= b` in `c.pv_lin` for any u64 term `b` cannot overflow u64.
+            nlin := c.pv_lin.len();
+            for li in nlin {
+                mut ub_b := []u8();
+                if (c.pv_lin[li].vars.len() == 3) && (c.pv_lin[li].coefs[0] == 1) && (c.pv_lin[li].coefs[1] == 1) && (c.pv_lin[li].coefs[2] == -1) && (c.pv_lin[li].rhs <= 0)
+                    && ((same(c.pv_lin[li].vars[0], left) && same(c.pv_lin[li].vars[1], right)) || (same(c.pv_lin[li].vars[0], right) && same(c.pv_lin[li].vars[1], left))) {
+                    ub_b = c.pv_lin[li].vars[2].clone();
+                }
+                if (ub_b.len() != 0) && pv_u64_term(&mut c, ub_b) {
+                    ok = true;
+                    break;
+                }
+            }
         }
     }
     if ok || (((k == 43) || (k == 45) || (k == 42)) && pv_lin_check_arith_with(&mut c, &facts, k, llo, lhi, rlo, rhi)) {
@@ -83934,7 +84824,39 @@ fn int_binary(c: &mut C, k: u64, left: u64, right: u64, ty: u64, at: u64) -> Val
             ty2 := bool_type(&mut c);
             return val(slot, ty2);
         }
-        slot := binary(&mut c, k, left, right, at);
+        mut a := left;
+        mut b := right;
+        if (k == 62) || (k == 269) {
+            a = right;
+            b = left;
+        }
+        c.mir_cov += 1;
+        get(&mut c, b, "%rcx");
+        get(&mut c, a, "%rax");
+        o(&mut c, "cmpq %rcx,%rax\n");
+        if k == 258 {
+            o(&mut c, "sete %al\n");
+        } else if k == 259 {
+            o(&mut c, "setne %al\n");
+        } else {
+            o(&mut c, "setb %al\n");
+        }
+        o(&mut c, "movzbq %al,%rax\n");
+        if (k == 269) || (k == 270) {
+            o(&mut c, "xorq $1,%rax\n");
+        }
+        slot := save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mt := mir_ty(&mut c, ty);
+            cc := if k == 258 { mir::CC_EQ }
+                else if k == 259 { mir::CC_NE }
+                else if k == 60 { mir::CC_LT }
+                else if k == 269 { mir::CC_LE }
+                else if k == 62 { mir::CC_GT }
+                else { mir::CC_GE };
+            mir_bridge::emit_icmp(&mut c.mb, slot, cc, mt, left, right, 0);
+        }
         ty2 := bool_type(&mut c);
         return val(slot, ty2);
     }
@@ -83961,32 +84883,67 @@ fn int_binary(c: &mut C, k: u64, left: u64, right: u64, ty: u64, at: u64) -> Val
         return val(s, ty);
     }
     if ((((k == 43) || (k == 45)) && ((bits < 64) || (signed != 0))) || ((k == 42) && (bits < 64))) {
+        proved := c.pv_arith_ok != 0;
+        c.pv_arith_ok = 0;
         c.mir_cov += 1;
-        ok := label(&mut c);
-        checked_integer_op(&mut c, k, left, right, ty, ok);
-        site_kind(&mut c, 2);
-        checked_abort(&mut c);
-        mark(&mut c, ok);
+        if proved && (c.verify_facts == 0) {
+            get(&mut c, right, "%rcx");
+            get(&mut c, left, "%rax");
+            if k == 43 {
+                o(&mut c, "addq %rcx,%rax\n");
+            } else if k == 45 {
+                o(&mut c, "subq %rcx,%rax\n");
+            } else {
+                o(&mut c, "imulq %rcx,%rax\n");
+            }
+        } else {
+            ok := label(&mut c);
+            checked_integer_op(&mut c, k, left, right, ty, ok);
+            site_kind(&mut c, 2);
+            if proved {
+                fx_called(&mut c);
+                o(&mut c, "call rt_abort\n");
+            } else {
+                checked_abort(&mut c);
+            }
+            mark(&mut c, ok);
+        }
         s := save(&mut c);
         c.mir_cov -= 1;
         if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
             mt := mir_ty(&mut c, ty);
             subop := if k == 43 { mir::OP_ADD } else if k == 45 { mir::OP_SUB } else { mir::OP_MUL };
-            site := mir_operator_site(&mut c, at);
-            mir_bridge::emit_overflow_binop(&mut c.mb, s, subop, mt, left, right, site, site);
+            if proved && (c.verify_facts == 0) {
+                fl := if signed != 0 { mir::FLAG_NSW } else { mir::FLAG_NUW };
+                mir_bridge::emit_binop(&mut c.mb, s, subop, mt, left, right, fl, 0);
+            } else {
+                site := mir_operator_site(&mut c, at);
+                mir_bridge::emit_overflow_binop(&mut c.mb, s, subop, mt, left, right, site, site);
+            }
         }
         return val(s, ty);
     }
     if (k == 47 || k == 37) {
+        proved_mask := c.pv_arith_ok;
+        c.pv_arith_ok = 0;
+        proved_nz := (proved_mask & 1) != 0;
+        proved_no_ovf := (proved_mask & 2) != 0;
         c.mir_cov += 1;
         get(&mut c, right, "%rcx");
         get(&mut c, left, "%rax");
-        o(&mut c, "testq %rcx,%rcx\n");
-        nz := label(&mut c);
-        jump(&mut c, "jnz", nz);
-        site_kind(&mut c, 5);
-        checked_abort(&mut c);
-        lname(&mut c, nz); o(&mut c, ":\n");
+        if !proved_nz || (c.verify_facts != 0) {
+            o(&mut c, "testq %rcx,%rcx\n");
+            nz := label(&mut c);
+            jump(&mut c, "jnz", nz);
+            site_kind(&mut c, 5);
+            if proved_nz {
+                fx_called(&mut c);
+                o(&mut c, "call rt_abort\n");
+            } else {
+                checked_abort(&mut c);
+            }
+            lname(&mut c, nz); o(&mut c, ":\n");
+        }
         if signed != 0 {
             o(&mut c, "movq %rax,%r10\nshrq $63,%r10\ntestq %r10,%r10\n");
             pa := label(&mut c);
@@ -84018,19 +84975,26 @@ fn int_binary(c: &mut C, k: u64, left: u64, right: u64, ty: u64, at: u64) -> Val
                 o(&mut c, "movq $0,%rdx\nsubq %rax,%rdx\nmovq %rdx,%rax\n");
                 o(&mut c, "jmp "); lname(&mut c, done); c.out.push(10);
                 lname(&mut c, pos); o(&mut c, ":\n");
-                mut half := 9223372036854775808;
-                if bits < 64 {
-                    half = 1;
-                    for _ in bits - 1 {
-                        half = half * 2;
+                if !proved_no_ovf || (c.verify_facts != 0) {
+                    mut half := 9223372036854775808;
+                    if bits < 64 {
+                        half = 1;
+                        for _ in bits - 1 {
+                            half = half * 2;
+                        }
+                    }
+                    o(&mut c, "movabsq $");
+                    on(&mut c, half);
+                    o(&mut c, ",%rcx\ncmpq %rcx,%rax\n");
+                    jump(&mut c, "jb", done);
+                    site_kind(&mut c, 2);
+                    if proved_no_ovf {
+                        fx_called(&mut c);
+                        o(&mut c, "call rt_abort\n");
+                    } else {
+                        checked_abort(&mut c);
                     }
                 }
-                o(&mut c, "movabsq $");
-                on(&mut c, half);
-                o(&mut c, ",%rcx\ncmpq %rcx,%rax\n");
-                jump(&mut c, "jb", done);
-                site_kind(&mut c, 2);
-                checked_abort(&mut c);
                 lname(&mut c, done); o(&mut c, ":\n");
             }
         }
@@ -84039,8 +85003,12 @@ fn int_binary(c: &mut C, k: u64, left: u64, right: u64, ty: u64, at: u64) -> Val
         if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
             mt := mir_ty(&mut c, ty);
             mop := if k == 47 { mir::OP_DIV } else { mir::OP_REM };
-            site := mir_operator_site(&mut c, at);
-            mir_bridge::emit_divrem(&mut c.mb, s, mop, mt, left, right, bits, signed != 0, site);
+            if proved_nz && (proved_no_ovf || (signed == 0)) && (c.verify_facts == 0) {
+                mir_bridge::emit_binop(&mut c.mb, s, mop, mt, left, right, 0, 0);
+            } else {
+                site := mir_operator_site(&mut c, at);
+                mir_bridge::emit_divrem_checked(&mut c.mb, s, mop, mt, left, right, bits, signed != 0, !proved_nz || (c.verify_facts != 0), site);
+            }
         }
         return val(s, ty);
     }
@@ -84108,18 +85076,35 @@ fn int_binary(c: &mut C, k: u64, left: u64, right: u64, ty: u64, at: u64) -> Val
         return val(s, ty);
     }
     if (k == 42) && (signed != 0) {
+        proved := c.pv_arith_ok != 0;
+        c.pv_arith_ok = 0;
         c.mir_cov += 1;
-        ok := label(&mut c);
-        checked_mul_i64(&mut c, left, right, ok);
-        site_kind(&mut c, 2);
-        checked_abort(&mut c);
-        mark(&mut c, ok);
+        if proved && (c.verify_facts == 0) {
+            get(&mut c, right, "%rcx");
+            get(&mut c, left, "%rax");
+            o(&mut c, "imulq %rcx,%rax\n");
+        } else {
+            ok := label(&mut c);
+            checked_mul_i64(&mut c, left, right, ok);
+            site_kind(&mut c, 2);
+            if proved {
+                fx_called(&mut c);
+                o(&mut c, "call rt_abort\n");
+            } else {
+                checked_abort(&mut c);
+            }
+            mark(&mut c, ok);
+        }
         s := save(&mut c);
         c.mir_cov -= 1;
         if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
             mt := mir_ty(&mut c, ty);
-            site := mir_operator_site(&mut c, at);
-            mir_bridge::emit_overflow_binop(&mut c.mb, s, mir::OP_MUL, mt, left, right, site, site);
+            if proved && (c.verify_facts == 0) {
+                mir_bridge::emit_binop(&mut c.mb, s, mir::OP_MUL, mt, left, right, mir::FLAG_NSW, 0);
+            } else {
+                site := mir_operator_site(&mut c, at);
+                mir_bridge::emit_overflow_binop(&mut c.mb, s, mir::OP_MUL, mt, left, right, site, site);
+            }
         }
         return val(s, ty);
     }
@@ -93306,11 +94291,18 @@ fn unified_match(c: &mut C) {
         }
         c.scope_end = outer_scope;
 
+        c.pos = arms[i].body_at;
+        braced_arm := is(&mut c, "{");
         if arm_atoms.len() != 0 {
             pv_ir_pending(&mut c, &arm_atoms);
         }
-        c.pos = arms[i].body_at;
+        if !braced_arm {
+            pv_ir_open(&mut c);
+        }
         arm_body(&mut c);
+        if !braced_arm {
+            pv_ir_close(&mut c);
+        }
         if c.terminated == 0 {
             cleanup(&mut c, payloads);
             all_terminated = false;
@@ -93986,7 +94978,10 @@ fn unified_loop(
         cleanup(&mut c, tests);
         pop_resources(&mut c, tests);
         expire_locals(&mut c);
-        guards := pv_ir_atoms(&mut c, guard_at, guard_end);
+        mut guards := pv_ir_atoms(&mut c, guard_at, guard_end);
+        if guards.len() == 0 {
+            guards = pv_ir_conjuncts(&mut c, guard_at, guard_end);
+        }
         mut lguards := []LinFact();
         pv_lin_parse_cmp(&mut c, guard_at, guard_end, false, false, &mut lguards);
         pv_ir_statement(&mut c, guard_at, guard_end);
@@ -99334,7 +100329,7 @@ fn scalar_convert(c: &mut C, value: Val, vstart: u64, vend: u64, target: &[u8], 
     if wrapping {
         to = (to % 512) + 512;
     }
-    proved := !wrapping && (source == 0) && pv_fits_cast(&mut c, vstart, vend, to);
+    proved := !wrapping && pv_fits_cast(&mut c, vstart, vend, from, to);
     after := types::replace(&mut c.pos, vend + 1); // the conversion, not the next argument
     slot := int_cast(&mut c, value.t, from, to, proved);
     c.pos = after;
@@ -104841,10 +105836,21 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                                     || k == 47
                                                     || k == 37
                                                     || k == 267 {
-                                                    if ((k == 271) || (k == 272)) && (c.raw == 0) {
-                                                        c.pv_arith_ok = pv_shift_ok(&mut c, rstart, rend, ty_arg(&mut c, it)).u64();
+                                                    ib18 := ty_arg(&mut c, it);
+                                                    is18 := ty_mode(&mut c, it) != 0;
+                                                    if ((k == 45) || (k == 43) || (k == 42)) && (c.raw == 0) {
+                                                        pv_arith_proof_ty(&mut c, k, lstart, rstart, rend, ib18, is18);
+                                                    } else if ((k == 47) || (k == 37)) && (c.raw == 0) {
+                                                        c.pv_arith_ok = pv_div_proof(&mut c, k, lstart, rstart - 1, rstart, rend, ib18, is18);
+                                                    } else if ((k == 271) || (k == 272)) && (c.raw == 0) {
+                                                        c.pv_arith_ok = pv_shift_ok(&mut c, rstart, rend, ib18).u64();
+                                                    }
+                                                    end_pos18 := c.pos;
+                                                    if (k == 43) || (k == 45) || (k == 42) || (k == 47) || (k == 37) {
+                                                        c.pos = rstart - 1;
                                                     }
                                                     result := int_binary(&mut c, k, snap, right.t, it, op_pos);
+                                                    c.pos = end_pos18;
                                                     t = result.t;
                                                     ty = result.ty;
                                                 } else {
@@ -111039,14 +112045,22 @@ fn assign_stmt(c: &mut C) {
             }
         }
         mut keep_upper := false;
-        if (kind_at(&mut c, op_at) == 61) && (c.pv_on != 0) && (op_at + 2 < c.pos) && pv_u64_term(&mut c, written)
+        if (kind_at(&mut c, op_at) == 263) && (c.pv_on != 0) && pv_unsigned_term(&mut c, written)
             && !pv_span_calls(&mut c, op_at + 1, c.pos - 1) {
-            rt_ub := pv_span_term(&mut c, op_at + 1, c.pos - 1);
-            if (rt_ub.len() != 0) && !same(rt_ub, written) && pv_unsigned_term(&mut c, rt_ub) {
-                mut pre_ub := []Atom();
-                pv_ir_read(&mut c, &mut pre_ub);
-                if pv_holds_c(&mut c, &pre_ub, 1, rt_ub, written, 0) {
+            keep_upper = true;
+        } else if (kind_at(&mut c, op_at) == 61) && (c.pv_on != 0) && (op_at + 2 < c.pos) && pv_unsigned_term(&mut c, written)
+            && !pv_span_calls(&mut c, op_at + 1, c.pos - 1) {
+            mut rt_off: i64 = 0;
+            rt_ub := pv_span_term_off(&mut c, op_at + 1, c.pos - 1, &mut rt_off);
+            if (rt_ub.len() != 0) && (rt_off <= 0) && pv_unsigned_term(&mut c, rt_ub) {
+                if same(rt_ub, written) {
                     keep_upper = true;
+                } else {
+                    mut pre_ub := []Atom();
+                    pv_ir_read(&mut c, &mut pre_ub);
+                    if pv_holds_c(&mut c, &pre_ub, 1, rt_ub, written, 0) {
+                        keep_upper = true;
+                    }
                 }
             }
         }
@@ -112864,6 +113878,23 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
                         }
                     }
                     require_type(&mut c, vty, expected);
+                }
+                ib_c := ty_arg(&mut c, expected);
+                is_c := ty_mode(&mut c, expected) != 0;
+                if ((op == 43) || (op == 45) || (op == 42)) && (c.raw == 0) && (op_tok >= 1) {
+                    mut tlo := op_tok - 1;
+                    while (tlo >= 2) && (kind_at(&mut c, tlo) == 1) && (kind_at(&mut c, tlo - 1) == 46) && (kind_at(&mut c, tlo - 2) == 1) {
+                        tlo -= 2;
+                    }
+                    pv_arith_spans_ty(&mut c, op, tlo, op_tok, vstart, vend, ib_c, is_c);
+                } else if ((op == 47) || (op == 37)) && (c.raw == 0) && (op_tok >= 1) {
+                    mut tlo := op_tok - 1;
+                    while (tlo >= 2) && (kind_at(&mut c, tlo) == 1) && (kind_at(&mut c, tlo - 1) == 46) && (kind_at(&mut c, tlo - 2) == 1) {
+                        tlo -= 2;
+                    }
+                    c.pv_arith_ok = pv_div_proof(&mut c, op, tlo, op_tok, vstart, vend, ib_c, is_c);
+                } else if ((op == 271) || (op == 272)) && (c.raw == 0) {
+                    c.pv_arith_ok = pv_shift_ok(&mut c, vstart, vend, ib_c).u64();
                 }
                 r := int_binary(&mut c, op, oldvalue, v.t, expected, op_tok);
                 v = val(r.t, expected);

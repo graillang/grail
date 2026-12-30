@@ -2061,6 +2061,38 @@ fn sccp_and_simplify(f: &mut MirFunc, tt: &MirTypeTable) -> u64 {
                     }
                 }
 
+                // Constant fold integer width conversions (canonical zero-/sign-extended 64-bit imm)
+                if ((op == OP_TRUNC) || (op == OP_ZEXT) || (op == OP_SEXT)) && a_const
+                    && (ty < tt.items.len()) && (tt.items[ty].kind == MT_INT) {
+                    av := f.insts[a - 1].imm;
+                    dbits := tt.items[ty].bits;
+                    dmask := bit_mask(dbits);
+                    mut res := av & dmask;
+                    if op == OP_SEXT {
+                        aty := f.insts[a - 1].ty;
+                        sbits := if (aty < tt.items.len()) && (tt.items[aty].bits != 0) { tt.items[aty].bits } else { 64 };
+                        smask := bit_mask(sbits);
+                        res = av & smask;
+                        if (sbits < 64) && ((res & (1 << (sbits - 1))) != 0) {
+                            res = (res | (18446744073709551615 - smask)) & dmask;
+                        }
+                    } else if op == OP_ZEXT {
+                        aty := f.insts[a - 1].ty;
+                        sbits := if (aty < tt.items.len()) && (tt.items[aty].bits != 0) { tt.items[aty].bits } else { 64 };
+                        res = av & bit_mask(sbits) & dmask;
+                    }
+                    if tt.items[ty].signed && (dbits < 64) && ((res & (1 << (dbits - 1))) != 0) {
+                        res = res | (18446744073709551615 - dmask);
+                    }
+                    f.insts[vid - 1].op = OP_CONST_INT;
+                    f.insts[vid - 1].a = 0;
+                    f.insts[vid - 1].b = 0;
+                    f.insts[vid - 1].imm = res;
+                    changed = true;
+                    total_changes += 1;
+                    continue;
+                }
+
                 // Algebraic identities (integer only — never float, preserving NaN/signed-zero soundness)
                 if (op == OP_ADD) && b_const && (f.insts[b - 1].imm == 0) {
                     repl[vid] = a;

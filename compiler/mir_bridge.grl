@@ -625,6 +625,19 @@ pub fn coerce_val(b: &mut MirBridge, val: u64, dst_ty: u64, loc_id: u64) -> u64 
     s_intlike := (sk == mir::MT_INT) || (sk == mir::MT_BOOL) || (sk == mir::MT_CHAR);
     d_intlike := (dk == mir::MT_INT) || (dk == mir::MT_BOOL) || (dk == mir::MT_CHAR);
     if s_intlike && d_intlike {
+        if (b.mod_mir.funcs[fid].insts[val - 1].op == mir::OP_CONST_INT) && (dk == mir::MT_INT) {
+            mut cimm := b.mod_mir.funcs[fid].insts[val - 1].imm;
+            if dbits < 64 {
+                mask := (1 << dbits) - 1;
+                cimm = cimm & mask;
+                if b.mod_mir.types.items[dst_ty].signed && ((cimm & (1 << (dbits - 1))) != 0) {
+                    cimm = cimm | (18446744073709551615 - mask);
+                }
+            } else if (sbits < 64) && !b.mod_mir.types.items[src_ty].signed {
+                cimm = cimm & ((1 << sbits) - 1);
+            }
+            return mir::emit_const_int(&mut b.mod_mir.funcs[fid], bb, dst_ty, cimm, loc_id);
+        }
         if dbits < sbits {
             return mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_TRUNC, dst_ty, val, 0, 0, 0, 0, loc_id);
         }
@@ -899,12 +912,29 @@ pub fn emit_divrem(
     signed: bool,
     loc_id: u64
 ) {
+    emit_divrem_checked(&mut b, dst_slot, op, ty, lhs_slot, rhs_slot, bits, signed, true, loc_id);
+}
+
+pub fn emit_divrem_checked(
+    b: &mut MirBridge,
+    dst_slot: u64,
+    op: u64,
+    ty: u64,
+    lhs_slot: u64,
+    rhs_slot: u64,
+    bits: u64,
+    signed: bool,
+    check_zero: bool,
+    loc_id: u64
+) {
     if !in_func(&b) { return; }
     bb := open_bb(&mut b);
     lv := load_slot(&mut b, lhs_slot, ty, loc_id);
     rv := load_slot(&mut b, rhs_slot, ty, loc_id);
     fid := cur_fid(&b);
-    _ := mir::emit_zero_check(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, rv, loc_id, loc_id);
+    if check_zero {
+        _ := mir::emit_zero_check(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, rv, loc_id, loc_id);
+    }
     if !signed {
         res := mir::emit(&mut b.mod_mir.funcs[fid], bb, op, ty, lv, rv, 0, 0, 0, loc_id);
         store_slot_val(&mut b, dst_slot, res, ty, loc_id);
