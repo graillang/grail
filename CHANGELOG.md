@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **Final-pin `f61b6891b` 3-target bootstrap reseed & multi-target verification (`compiler/bootstrap/`, `tests/native-cases.json`, `docs/design/design-completion.md`, `docs/design/final-report.md`):**
+  - Published and verified fresh 3-target `f61b6891b` bootstrap seeds (`native.s.zst` `2c7180e4...` / `114,111,139` B, `aarch64.s.zst` `783ef0c5...` / `250,274,481` B, `riscv64.s.zst` `9303f4e5...` / `206,769,193` B, `manifest.json` `a65aaaa8...`) with direct self-hosting + assembly identity on `x86_64`, `aarch64`, and `riscv64`, plus `bootstrap.mjs verify x86_64` PASS.
+  - Completed full `f61b6891b` multi-target sweep: `x86_64` native `4,612/0`, `x86_64` LLVM `4,371/0`, `aarch64` `4,398/0`, `riscv64` `4,398/0`, `selfhost` (`114,111,139` B), `ffi` (`91+34`), `ffi_host` (`5/5`), `ffi_rt`, `rv64` LP64D, `bun test` (`143/143`), MIR + ASan/UBSan sanitize, and `mir-llvm` parity (`1,623/1,623`).
+  - Scoped `tls-generic-transport-in-memory` to `"targets": ["x86_64"]` in `tests/native-cases.json` (matching the other host-OpenSSL linking `tls-*` tests) and synced `docs/design/design-completion.md` (`L350`, `L354`) and `docs/design/final-report.md` §3 to the final `f61b6891b` receipts.
+
 - **Phase 9 Gate 5 (`L335` / `L353`) CLOSED — 2/2 consecutive CLEAN newcomer trials on `f61b6891b` (`docs/design/newcomer-trial-phase8-t56.md`, `docs/design/design-completion.md`, `docs/design/final-report.md`):**
   - **Trial 56 CLEAN (2/2 consecutive on `f61b6891b`):** Pure `openai/gpt-6.3-astra` `max` (5/5 sessions, 0 fallbacks), 4/4 official grader PASS, 4/4 independent verification (17/17 tests) PASS, 12/12 zero-warning `fmt`/`check`/`build`, 10/10 negative compiler diagnostics PASS, 0/0/0 checkout diff across 13,662 entries, **0 `doc` / 0 `limitation` / 0 `bug` / 0 `poor-message`** (verbatim archive SHA-256 `07eac989643a9fab46b2e9a0cf0fb08c38735d320cc5f02049c05d72407d9425`).
   - **All Phase 0–9 language-design checklist boxes closed (0 unchecked boxes remaining in `docs/design/design-completion.md`)** and `docs/design/final-report.md` reconciled to final sign-off.
