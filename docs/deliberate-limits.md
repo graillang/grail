@@ -49,7 +49,10 @@ Where code attempts a refused feature, the compiler rejects it with a targeted d
 - **Why omitted:** Holding a lock across arbitrary control flow or task suspension points is a
   primary source of deadlocks and priority inversion.
 - **What to use instead:** Scoped closures `m.lock(|v| ...)` and `m.try_lock(|v| ...)` bound lock
-  duration lexically and enforce `$no_suspend` inside the critical section statically.
+  duration lexically and enforce `$no_block $no_suspend` inside the critical section statically.
+  When you need to serialize blocking I/O (such as a shared log file or socket), use
+  `sync::Semaphore::new(1)` (`sem.acquire(1, || ...)` permits blocking) or a dedicated worker task
+  behind a `Channel`.
 
 ### 7. No colored `async` / `await`
 - **Why omitted:** Splitting every function and interface into sync vs async duplicates the entire
@@ -129,8 +132,8 @@ Other temporaries and bindings may retain their own slots for the whole function
 A call to a generic type's own function (`Node::empty()` inside `impl<K, V> Node<K, V>`) must fix its type arguments at the call site from arguments, the expected type, or explicit `Node<K, V>::empty()` syntax; inference does not look ahead to how the binding is used on later lines. `error[E0021]` names the fix.
 
 ### 17. Mutable Cursor Descent in a Loop
-A `&mut` cursor may walk down a tree in a loop with `node = &mut node.kids[expr];`, where `kids` is a vector field and `expr` is any index expression that does not retain a live borrow. The cursor keeps its original exclusive borrow, so the tree stays locked while the cursor is in use. The step is refused (`E0008`) when:
-- a reference, slice or closure taken from the old node is still in use, even one to a different field;
+A `&mut` cursor may walk down a tree or linked structure in a loop either directly (`node = &mut node.kids[expr];`, where `kids` is a vector field and `expr` retains no live borrow) or through loop-local pattern/projection reborrows (`while Some(n) := cur { cur = &mut n.next; }`, where each intermediate `&mut` binding `n` is consumed by the step). The cursor keeps its original exclusive borrow, so the structure stays locked while the cursor is in use. The step is refused (`E0008`/`E0006`) when:
+- a reference, slice, field borrow, or closure taken from the old node is still in use (including across conditional branches, `defer`, or outer loops);
 - the reference the cursor was made from (`root` after `mut node := root`) is mentioned on any later path, including the next iteration;
-- the node type contains borrows, or the step is written another way: a longer path (`node.a.kids[i]`), a plain field, a `Box`, or a method that returns `&mut Node`.
-- **What to use instead:** Recurse on `&mut Node` (one stack frame per tree level — O(log N) for balanced trees) or maintain an index path (`[]u64`) and navigate from the root on mutation.
+- the node type can contain borrows, or the step goes through a function/method call returning `&mut Node`.
+- **What to use instead:** For call-based or borrow-bearing traversals, recurse on `&mut Node` or maintain an index path (`[]u64`) and navigate from the root on mutation.

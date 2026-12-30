@@ -1,5 +1,21 @@
 ## Unreleased
 
+- **Language-design regularity & prover spelling invariance (Review `01a2c849` fixes):**
+  - **Prover & validator spelling invariance (`compiler/native.grl`, `compiler/validate.grl`):**
+    - Unified integer literal parsing (`0x`/`0b`/`0o`, `_` separators, integer suffixes) with decimal canonicalization, non-shadowed module `const` resolution, and checked constant folding (`(1 << 8) - 1`) symmetrically across prover and validator.
+    - Added symmetric bitwise `&`, built-in unsigned `.wrap_u8()`/`.wrap_u16()`/`.wrap_u32()` and `.u64()`/`.u32()`/`.u16()`/`.u8()` upper bounds (blocking user struct spoofing and signed modulo/div wrap casts), and immutable local `bool` condition binding tracking (`ok := x < 256; if ok { ... }`).
+    - Fixed `[]u8` (`bytes`) struct field length predicates (`struct B { d: []u8 requires d.len() > 0 }`, `Grid` cross-field predicates, and mutator re-checks) to match `[]u16`/`[]u64`.
+    - Fixed `ensures` proving on direct tail and `return <expr>;` expressions (`$no_panic fn g(n: u64) -> u64 requires n > 0 ensures result < n { n - 1 }`), added unsigned division (`n / k <= n`, `n / k < n` when `n > 0 && k >= 2`) and `min`/`max` bounds, fixed multiple `ensures` clause parsing, wired direct callee `ensures` into slice indexing and `for i in n - 1` monotone post-loop facts, fixed `b_shr + 2` in `validate.grl`, and deleted a dead `if false` block.
+    - Added 4 end-to-end probes (`p7_30`–`p7_33` in `phase7-prover-probes.json`), 11 `--forge-index-facts` soundness attacks (`atk_r1_*` in `prover-attacks.json`), and 3 `[]u8` field-predicate tests (`tests/native-cases.json`).
+  - **Unified Copy rules, generic deref/inference, cursor descent, formatting, and `W0008` (`compiler/native.grl`, `compiler/ownership.grl`, `compiler/explain.grl`):**
+    - Unified Copy semantics (`is_copy_in_scope`) across primitives, `$copy` structs/enums/distinct, structural Copy tuples/options/arrays, shared borrows, and generic `T: Copy` in `for x in vec`, `match &x`, and `$derive` enum codegen (`dr_will_copy`).
+    - Added `&Box<T>`/`&mut Box<T>` and `&[]T`/`&mut []T` deref coercion during generic type-argument unification (`infer_type`).
+    - Propagated expected types into `Mutex::new`, `RwLock::new`, `Rc::new`, `Arc::new`, and `Atomic::new` so `Mutex::new([])` infers its vector type from let/field/call expected types.
+    - Extended sound mutable cursor descent (`cursor_chain` / `cursor_pattern_descent`) to loop-local pattern reborrows (`while Some(n) := cur { cur = &mut n.next; }`) with full alias, conditional, `defer`, and nested-loop escape rejection.
+    - Enabled text formatting (`f"{...}"` / `println`) for `(&T)?`, `E!(&T)`, and `[](&T)` via reference unwrapping in `record_text` and `print_value_inner`.
+    - Added warning `W0008` (with `grail explain W0008` and CLI tests in `tools/test-cli.mjs`) when a built-in/stdlib inherent method shadows an in-scope user interface method on dot-call lookup.
+    - Updated `docs/reference.md` and `docs/deliberate-limits.md` (Sections 6 and 17) and added 19 positive and adversarial regression cases to `tests/native-cases.json`.
+
 - **Benchmarks (Blood rival integration):**
   - Added Blood (`blood 0.0.28`) to the rival benchmark harness across `tools/rivals/common.mjs`, `tools/bench-rivals.mjs` (`Blood rel` / `Blood dev` / `Blood native`, `BLOOD_CPU=generic|native`, `BLOOD_THREADS`), `tools/compile-rivals.mjs` + `tools/rivals/app-project.mjs` (`hello`, `syn1000`, `syn4000`, `app2000`, and 7 engine twins), `tools/perf-charts.mjs`, and `tools/book.test.mjs`.
   - Added 19 checksum-verified Blood twins in `bench/rivals/*.blood` covering all 10 core benchmarks (`dot_f32`, `dot_f64`, `ffi_call`, `fnv`, `matmul`, `nbody`, `sieve`, `sort`, `xform_f32`, `xform_f64`), 8 engine benchmarks (`bintrees`, `chan`, `dyncall`, `ecs`, `hashmap`, `iterchain`, `json`, `text`), and parallel `ecs_par`.

@@ -1115,8 +1115,10 @@ fn main() {
 ### Refinements
 
 - **Parameter predicates:** `fn get(v: &[u64], i: u64 requires i < v.len()) -> u64`.
-- **Function contracts:** `requires <bool_expr>` and `ensures <bool_expr>` clauses after the
-  parameter list and result type (`result` names the return value in `ensures`).
+- **Function contracts:** One or more `requires <bool_expr>` and `ensures <bool_expr>` clauses
+  after the parameter list and result type (`result` names the return value in `ensures`). Direct
+  tail expressions and `return <expr>;` statements prove `ensures` identically to binding the
+  result into a local first.
 - **Field predicates:** `struct Span { lo: u64, hi: u64 requires lo <= hi }`. Checked on construction
   and writes; built-in mutating methods on refined vector/`bytes` fields (`push`, `pop`, `clear`,
   `truncate`, `insert`, `remove`, `swap`, `reverse`, etc.) automatically re-check the field and
@@ -1138,7 +1140,10 @@ fn main() {
   and `while lo <= hi` with `hi = mid - 1`), unsigned division bounds (`i < n / 2` -> `2 * i + 1 < n`),
   bounded monotone `for`-loop counters (`c += 1` at most once per iteration -> `c <= i`),
   disjunctive `while`/`if` guards (`while i < a.len() || j < b.len()`), `if`/`else` branch fact joins,
-  break-checked speculative loop preservation, verified loop `invariant` clauses, byte literals
+  break-checked speculative loop preservation, verified loop `invariant` clauses, spelling-invariant integer literals (`0x`/`0b`/`0o`,
+  `_` digit separators, integer suffixes, non-shadowed `const` values, and constant-folded shift/arithmetic
+  expressions such as `(1 << 8) - 1`), symmetric `&`/`.wrap_u8()`/`.u64()` bounds on unsigned built-in
+  integers, immutable local `bool` guard bindings (`ok := x < 256; if ok { ... }`), byte literals
   (`b'0'..=b'9'`), inclusive/linear `for` ranges, braced and braceless `match` literal/range arms, and `assert`s. Proved calls jump directly to a zero-overhead `<sym>.proved` entry; unproved calls keep
   their runtime check. A call whose constant arguments violate a constant predicate (such as `f(0)`
   for `requires x > 0`) is a compile error; length-dependent predicates on a borrowed slice view are
