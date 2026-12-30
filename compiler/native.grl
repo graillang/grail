@@ -559,6 +559,7 @@ $copy struct LnEvent {
 $copy struct Origin {
     place: u64,
     region: u64,
+    outer_region: u64,
     param_cb: bool
 }
 // A loan held by a C pointer made from Grail storage (`cptr`/`cptr_mut`): `at` is the token of the
@@ -1469,6 +1470,7 @@ struct C {
     move_file: []u64,
     origins: []Origin,
     lazy_field_loans: []u64,
+    cur_outlives: []u64,
     scope_end: u64,
     // Per-body index for `last_name` (one linear pass per function body `[ln_start, ln_end)`).
     ln_file: u64,
@@ -9156,6 +9158,55 @@ fn writeback_owners(c: &mut C, dst: u64, require_local: bool) -> []u64 {
 }
 // Ordinary stores and writebacks through callbacks use exactly the same
 // invariant lifetime test. Static and frame-backed origins are handled apart.
+fn add_outlives_pair(pairs: &mut []u64, longer: u64, shorter: u64) {
+    if (longer == 0) || (shorter == 0) || (longer == shorter) {
+        return;
+    }
+    for i in pairs.len() / 2 {
+        if (pairs[2 * i] == longer) && (pairs[2 * i + 1] == shorter) {
+            return;
+        }
+    }
+    pairs.push(longer);
+    pairs.push(shorter);
+}
+// Transitive closure of lifetime outlives constraints `longer: shorter` over `pairs`.
+fn region_outlives_in(pairs: &[u64], longer: u64, shorter: u64) -> bool {
+    if (longer == 0) || (shorter == 0) {
+        return false;
+    }
+    if (longer == shorter) || (longer == STATIC_REGION) || (longer == 18446744073709551615) {
+        return true;
+    }
+    if pairs.len() == 0 {
+        return false;
+    }
+    mut queue := []u64[longer];
+    mut head := 0;
+    while head < queue.len() {
+        cur := queue[head];
+        head += 1;
+        for i in pairs.len() / 2 {
+            if pairs[2 * i] == cur {
+                nxt := pairs[2 * i + 1];
+                if nxt == shorter {
+                    return true;
+                }
+                mut seen := false;
+                for qi in queue.len() {
+                    if queue[qi] == nxt {
+                        seen = true;
+                        break;
+                    }
+                }
+                if !seen {
+                    queue.push(nxt);
+                }
+            }
+        }
+    }
+    return false;
+}
 fn writeback_allows(c: &mut C, allowed: &[u64], loan: u64) -> bool {
     origin := c.check.loans[loan - 1].source;
     r := region_of(&mut c, origin);
@@ -9164,7 +9215,7 @@ fn writeback_allows(c: &mut C, allowed: &[u64], loan: u64) -> bool {
     }
     if r != 0 {
         for j in allowed.len() {
-            if allowed[j] == r { return true; }
+            if origin_outlives(&mut c, origin, allowed[j]) { return true; }
         }
     }
     return false;
@@ -11846,17 +11897,50 @@ fn region_of(c: &mut C, place: u64) -> u64 {
     }
     return 0;
 }
+fn outer_region_of(c: &mut C, place: u64) -> u64 {
+    for i in c.origins.len() {
+        o := &c.origins[i];
+        root := o.place;
+        outer := o.outer_region;
+        if ownership::ancestor(&c.check, root, place) {
+            return outer;
+        }
+    }
+    return 0;
+}
+// A borrow's origin outlives `target` either via its own lifetime (and declared outlives bounds)
+// or, for a shared borrow projected out of a reference `&'outer P<'a>`, via its container's
+// `'outer` lifetime (since the call-site bond on `'outer` already keeps the container alive).
+fn origin_outlives(c: &mut C, source: u64, target: u64) -> bool {
+    r := region_of(&mut c, source);
+    if region_outlives_in(&c.cur_outlives, r, target) {
+        return true;
+    }
+    outer := outer_region_of(&mut c, source);
+    if (outer != 0) && region_outlives_in(&c.cur_outlives, outer, target) {
+        return true;
+    }
+    return false;
+}
 fn external_place(c: &mut C, region: u64, copy: u64) -> u64 {
     p := if region == 18446744073709551615 {
         ownership::anon_root(&mut c.check, copy)
     } else {
         ownership::external_root(&mut c.check, copy)
     };
-    c.origins.push(Origin { place: p, region: region, param_cb: false });
+    c.origins.push(Origin { place: p, region: region, outer_region: 0, param_cb: false });
     return p;
 }
 fn add_external_capture(c: &mut C, holder: u64, region: u64, mode: u64) -> u64 {
     source := external_place(&mut c, region, 0);
+    loan := lend(&mut c, source, mode);
+    bond(&mut c, holder, loan);
+    return source;
+}
+fn add_external_capture_outer(c: &mut C, holder: u64, region: u64, outer_region: u64, mode: u64) -> u64 {
+    source := external_place(&mut c, region, 0);
+    oi := c.origins.len() - 1;
+    c.origins[oi].outer_region = outer_region;
     loan := lend(&mut c, source, mode);
     bond(&mut c, holder, loan);
     return source;
@@ -12029,16 +12113,21 @@ fn stored_source(c: &mut C, slot: u64, ty: u64) {
         return;
     }
     rs := type_regions(&mut c, ty);
+    mode := ty_mode(&mut c, ty);
     mut r := 0;
-    if rs.len() == 1 {
+    if mode != 0 {
+        // A mutable borrow stored inside a referenced struct/enum (`&'self mut M<a>` or `&'self M<a>`)
+        // cannot be copied out with lifetime `a`: reborrowing through `'self` is bounded by `'self`.
+        r = preg;
+    } else if rs.len() == 1 {
         r = rs[0];
     } else if (rs.len() == 0) && (c.closure_env != 0) {
         r = preg;
     } else {
         fail(&mut c, "stored capture lifetime missing");
     }
-    mode := ty_mode(&mut c, ty);
-    target := add_external_capture(&mut c, place, r, mode);
+    outer_r := if mode == 0 { preg } else { 0 };
+    target := add_external_capture_outer(&mut c, place, r, outer_r, mode);
     if is_field_place {
         c.lazy_field_loans.push(c.check.loans.len());
         c.lazy_field_loans.push(place);
@@ -13058,8 +13147,9 @@ fn validate_return(c: &mut C, v: Val) {
                 region := region_of(&mut c, source);
                 mut allowed := 0;
                 for j in rs.len() {
-                    if rs[j] == region {
+                    if origin_outlives(&mut c, source, rs[j]) {
                         allowed = 1;
+                        break;
                     }
                 }
                 if (region != 18446744073709551615) && (region != STATIC_REGION) {
@@ -13077,6 +13167,7 @@ fn validate_return(c: &mut C, v: Val) {
             }
         }
     }
+    check_invariant_mut_regions(&mut c, v.ty, c.result, false, 0);
     k := ty_kind(&mut c, v.ty);
     if (k == 5) || (k == 7) || (k == 27) {
         if found == 0 {
@@ -13084,6 +13175,64 @@ fn validate_return(c: &mut C, v: Val) {
         }
     }
     return;
+}
+fn check_invariant_mut_regions(c: &mut C, actual: u64, expected: u64, invariant: bool, depth: u64) {
+    if (depth > 12) || !is_type_id(actual) || !is_type_id(expected) {
+        return;
+    }
+    ak := ty_kind(&mut c, actual);
+    ek := ty_kind(&mut c, expected);
+    if ak != ek {
+        return;
+    }
+    if invariant && ((ak == 5) || (ak == 7) || (ak == 27)) {
+        ar := type_regions(&mut c, actual);
+        er := type_regions(&mut c, expected);
+        if (ar.len() == 1) && (er.len() == 1) {
+            ra := ar[0];
+            re := er[0];
+            if (ra != 0) && (re != 0) && (ra != 18446744073709551615) && (re != 18446744073709551615)
+                && !is_closure_elided_region(ra) && !is_closure_elided_region(re) {
+                if !region_outlives_in(&c.cur_outlives, ra, re) || !region_outlives_in(&c.cur_outlives, re, ra) {
+                    fail(&mut c, "returned borrow escapes its declared input lifetime");
+                }
+            }
+        }
+    }
+    if (ak == 7) || (ak == 27) {
+        next_inv := invariant || (ty_mode(&mut c, expected) != 0);
+        check_invariant_mut_regions(&mut c, ty_arg(&mut c, actual), ty_arg(&mut c, expected), next_inv, depth + 1);
+        return;
+    }
+    if (ak == 6) || (ak == 13) || (ak == 16) || (ak == 29) || (ak == 32) || (ak == 34) || (ak == 38) {
+        check_invariant_mut_regions(&mut c, ty_arg(&mut c, actual), ty_arg(&mut c, expected), invariant, depth + 1);
+        return;
+    }
+    if ak == 8 {
+        if invariant {
+            ar := type_regions(&mut c, actual);
+            er := type_regions(&mut c, expected);
+            if ar.len() == er.len() {
+                for ri in ar.len() {
+                    ra := ar[ri];
+                    re := er[ri];
+                    if (ra != 0) && (re != 0) && (ra != 18446744073709551615) && (re != 18446744073709551615)
+                        && !is_closure_elided_region(ra) && !is_closure_elided_region(re) {
+                        if !region_outlives_in(&c.cur_outlives, ra, re) || !region_outlives_in(&c.cur_outlives, re, ra) {
+                            fail(&mut c, "returned borrow escapes its declared input lifetime");
+                        }
+                    }
+                }
+            }
+        }
+        aargs := type_args(&mut c, actual);
+        eargs := type_args(&mut c, expected);
+        if aargs.len() == eargs.len() {
+            for i in aargs.len() {
+                check_invariant_mut_regions(&mut c, aargs[i], eargs[i], invariant, depth + 1);
+            }
+        }
+    }
 }
 fn place_of(c: &mut C, slot: u64) -> u64 {
     r := resource(&mut c, slot);
@@ -14088,6 +14237,41 @@ fn projected_source(c: &mut C, parent: u64, slot: u64, ty: u64) {
         }
     }
     stored_source(&mut c, slot, ty);
+    if (c.raw == 0) && (parent != 0) {
+        dst := place_of(&mut c, slot);
+        if (dst != 0) && !bond_under(&mut c, dst) {
+            preg := region_of(&mut c, parent);
+            if preg != 0 {
+                k := ty_kind(&mut c, ty);
+                if (k == 5) || (k == 7) || (k == 27) {
+                    mode := ty_mode(&mut c, ty);
+                    rs := type_regions(&mut c, ty);
+                    mut r := 0;
+                    if mode != 0 {
+                        r = preg;
+                    } else if rs.len() == 1 {
+                        r = rs[0];
+                    } else if (rs.len() == 0) && (c.closure_env != 0) {
+                        r = preg;
+                    }
+                    if r != 0 {
+                        outer_r := if mode == 0 { preg } else { 0 };
+                        target := add_external_capture_outer(&mut c, dst, r, outer_r, mode);
+                        if k == 7 {
+                            set_target(&mut c, slot, target, slot + 1);
+                        }
+                    }
+                } else if contains_borrow(&mut c, ty, 0) || may_hide_borrow(&mut c, ty) {
+                    caps := type_caps(&mut c, ty, 0);
+                    for i in caps.len() {
+                        target := external_place(&mut c, caps[i], 0);
+                        loan := lend(&mut c, target, 0);
+                        bond_kind(&mut c, dst, loan, 1);
+                    }
+                }
+            }
+        }
+    }
     return;
 }
 fn alias_field(c: &mut C, slot: u64, ty: u64, base: u64, field: u64, via: u64) -> Val {
@@ -15409,6 +15593,29 @@ fn warn_large_implicit_copy(c: &mut C, ty: u64) {
         warn_at(&mut c, pos, "W0002", msg, "use `.clone()` or pass by `&`");
     }
     return;
+}
+// Returning a Copy borrow or Copy aggregate projected from a field/reference (`self.s`) copies it
+// via `move_value` (preserving its loans) rather than attempting to move out of `&self`.
+// Mutable borrows (`&mut T`, `&mut [T]`, `&mut [u8]`) are NOT Copy and continue to `move_out`.
+fn return_copy_if_copy(c: &mut C, v: Val) -> Val {
+    if c.raw != 0 {
+        return v;
+    }
+    sres := resource(&mut c, v.t);
+    if (sres == 0) || (c.resources[sres - 1].base == 0) {
+        return v;
+    }
+    mv_bt := if (ty_kind(&mut c, v.ty) == 10) && spec_is_copy(&mut c, v.ty) { base_type(&mut c, v.ty) } else { v.ty };
+    sk := ty_kind(&mut c, mv_bt);
+    is_shared_borrow := ((sk == 5) || (sk == 7) || (sk == 27)) && (ty_mode(&mut c, mv_bt) == 0);
+    is_copy_tparam := tparam_is_copy(&mut c, v.ty);
+    is_copy_agg := ((ty_kind(&mut c, v.ty) != 10) || spec_is_copy(&mut c, v.ty))
+        && (is_borrow_copy_record(&mut c, v.ty)
+            || (is_array(&mut c, v.ty) && contains_borrow(&mut c, v.ty, 0) && type_is_borrow_copy(&mut c, v.ty, 0)));
+    if is_shared_borrow || is_copy_tparam || is_copy_agg {
+        return move_value(&mut c, v);
+    }
+    return v;
 }
 fn move_value(c: &mut C, v: Val) -> Val {
     materialise(&mut c, v.t, v.ty);
@@ -45349,6 +45556,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         move_file: []u64(),
         origins: []Origin(),
         lazy_field_loans: []u64(),
+        cur_outlives: []u64(),
         scope_end: s.scope_end,
         ln_file: 0,
         ln_toks_len: 0,
@@ -47140,6 +47348,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
     c.move_file.clear();
     c.origins.clear();
     c.lazy_field_loans.clear();
+    c.cur_outlives.clear();
     c.loop_frames.clear();
     c.defers.clear();
     c.in_defer = 0;
@@ -74498,6 +74707,7 @@ fn resolve_some_call(c: &mut C, template: u64, map: &[u64], expected_some: u64, 
     saved_move_file := types::take(&mut c.move_file);
     saved_origins := types::take(&mut c.origins);
     saved_lazy_field_loans := types::take(&mut c.lazy_field_loans);
+    saved_cur_outlives := types::take(&mut c.cur_outlives);
     saved_next := types::replace(&mut c.next, 0);
     saved_homes := types::take(&mut c.result_homes);
     saved_valid_enum_slots := types::take(&mut c.valid_enum_slots);
@@ -74623,6 +74833,7 @@ fn resolve_some_call(c: &mut C, template: u64, map: &[u64], expected_some: u64, 
     c.move_file = saved_move_file;
     c.origins = saved_origins;
     c.lazy_field_loans = saved_lazy_field_loans;
+    c.cur_outlives = saved_cur_outlives;
     c.next = saved_next;
     c.result_homes = saved_homes;
     c.valid_enum_slots = saved_valid_enum_slots;
@@ -87658,6 +87869,7 @@ fn isolated_body_type(c: &mut C, start: u64, names: &[[]u8], params: &[u64], all
     saved_move_file := types::take(&mut c.move_file);
     saved_origins := types::take(&mut c.origins);
     saved_lazy_field_loans := types::take(&mut c.lazy_field_loans);
+    saved_cur_outlives := types::take(&mut c.cur_outlives);
     saved_next := types::replace(&mut c.next, 0);
     saved_homes := types::take(&mut c.result_homes);
     saved_valid_enum_slots := types::take(&mut c.valid_enum_slots);
@@ -87800,6 +88012,7 @@ fn isolated_body_type(c: &mut C, start: u64, names: &[[]u8], params: &[u64], all
     c.move_file = saved_move_file;
     c.origins = saved_origins;
     c.lazy_field_loans = saved_lazy_field_loans;
+    c.cur_outlives = saved_cur_outlives;
     c.next = saved_next;
     c.result_homes = saved_homes;
     c.valid_enum_slots = saved_valid_enum_slots;
@@ -90109,6 +90322,7 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
         c.move_file = []u64();
         c.origins = []Origin();
         c.lazy_field_loans = []u64();
+        c.cur_outlives = []u64();
         c.loop_frames = []LoopFrame();
         c.defers = []Defer();
         c.in_defer = 0;
@@ -90422,6 +90636,7 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
                 v = adopt_value(&mut c, v, start, c.pos, ret);
                 require_type(&mut c, v.ty, ret);
                 validate_return(&mut c, val(v.t, v.ty));
+                v = return_copy_if_copy(&mut c, v);
                 move_out(&mut c, val(v.t, v.ty));
                 after_ce := c.pos;
                 c.pos = start;
@@ -94950,7 +95165,7 @@ fn pat_ref_copy_val(c: &mut C, slot: u64, ty0: u64, bmut: u64, owner_slot: u64) 
     return bslot;
 }
 fn pat_ref_should_copy(c: &mut C, ty0: u64, refmode: u64) -> bool {
-    if (ty_kind(&mut c, ty0) == 5) || (ty_kind(&mut c, ty0) == 27) {
+    if ((ty_kind(&mut c, ty0) == 5) || (ty_kind(&mut c, ty0) == 27)) && (ty_mode(&mut c, ty0) == 0) {
         return true;
     }
     return (refmode == 0) && is_copy_in_scope(&mut c, ty0, 0);
@@ -113024,6 +113239,7 @@ fn local_type_item(c: &mut C) {
         sv_move_file := types::take(&mut c.move_file);
         sv_origins := types::take(&mut c.origins);
         sv_lazy_field_loans := types::take(&mut c.lazy_field_loans);
+        sv_cur_outlives := types::take(&mut c.cur_outlives);
         sv_loop_frames := types::take(&mut c.loop_frames);
         sv_defers := types::take(&mut c.defers);
         sv_in_defer := types::replace(&mut c.in_defer, 0);
@@ -113098,6 +113314,7 @@ fn local_type_item(c: &mut C) {
         c.move_file = sv_move_file;
         c.origins = sv_origins;
         c.lazy_field_loans = sv_lazy_field_loans;
+        c.cur_outlives = sv_cur_outlives;
         c.loop_frames = sv_loop_frames;
         c.defers = sv_defers;
         c.in_defer = sv_in_defer;
@@ -113177,6 +113394,7 @@ fn local_generic_fn(c: &mut C) {
     sv_move_file := types::take(&mut c.move_file);
     sv_origins := types::take(&mut c.origins);
     sv_lazy_field_loans := types::take(&mut c.lazy_field_loans);
+    sv_cur_outlives := types::take(&mut c.cur_outlives);
     sv_loop_frames := types::take(&mut c.loop_frames);
     sv_defers := types::take(&mut c.defers);
     sv_in_defer := types::replace(&mut c.in_defer, 0);
@@ -113218,6 +113436,7 @@ fn local_generic_fn(c: &mut C) {
     c.move_file = sv_move_file;
     c.origins = sv_origins;
     c.lazy_field_loans = sv_lazy_field_loans;
+    c.cur_outlives = sv_cur_outlives;
     c.loop_frames = sv_loop_frames;
     c.defers = sv_defers;
     c.in_defer = sv_in_defer;
@@ -113512,6 +113731,7 @@ fn return_exit(c: &mut C, how: u64) {
         c.pv_synth_name = ret_sn;
         c.pv_synth_ty = ret_st;
     }
+    v = return_copy_if_copy(&mut c, v);
     ret_hold := pin_return_loans(&mut c, val(v.t, v.ty));
     move_out(&mut c, val(v.t, v.ty));
     callback_copy_back(&mut c);
@@ -126797,6 +127017,7 @@ pub fn run_compiler() -> u64 {
         move_file: []u64(),
         origins: []Origin(),
         lazy_field_loans: []u64(),
+        cur_outlives: []u64(),
         scope_end: 0,
         ln_file: 0,
         ln_toks_len: 0,
