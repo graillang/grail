@@ -3,6 +3,7 @@
 - **Benchmarks (Blood rival integration):**
   - Added Blood (`blood 0.0.28`) to the rival benchmark harness across `tools/rivals/common.mjs`, `tools/bench-rivals.mjs` (`Blood rel` / `Blood dev` / `Blood native`, `BLOOD_CPU=generic|native`, `BLOOD_THREADS`), `tools/compile-rivals.mjs` + `tools/rivals/app-project.mjs` (`hello`, `syn1000`, `syn4000`, `app2000`, and 7 engine twins), `tools/perf-charts.mjs`, and `tools/book.test.mjs`.
   - Added 19 checksum-verified Blood twins in `bench/rivals/*.blood` covering all 10 core benchmarks (`dot_f32`, `dot_f64`, `ffi_call`, `fnv`, `matmul`, `nbody`, `sieve`, `sort`, `xform_f32`, `xform_f64`), 8 engine benchmarks (`bintrees`, `chan`, `dyncall`, `ecs`, `hashmap`, `iterchain`, `json`, `text`), and parallel `ecs_par`.
+  - Refreshed `bench/results/{bench-rivals,engine,parallel,compile}.json` and regenerated all 12 SVGs in `docs/charts/` on Ryzen 9 7900X (`archlinux`, `blood 0.0.28`, `clang 23.1.5`, `gcc 16.2.1`, `rustc 1.98.0`, `go 1.27.4`, `zig 0.14.1`): Grail builds 1.9x faster than Blood (1.66x vs 3.22x geomean), checks 1.9x faster (3.18x vs 6.10x), runs dev builds 1.9x faster (1.57x vs 3.05x), and averages 1.38x in release vs Blood 1.32x, C 1.40x, C++ 1.42x, and Rust 1.47x (`bun test tools/book.test.mjs` 16/16 pass).
 
 - **Wave A6 (compile-speed & warm-check cache fixes, prover work budget, compile/runtime performance audit):**
   - Fixed four compounding compile-speed and incremental `grail check` regressions:
