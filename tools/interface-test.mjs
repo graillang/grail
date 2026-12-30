@@ -262,6 +262,9 @@ function effectsAt(bytes, from) {
   at += 1; // public
   at = skipVar(bytes, at); // generic parameters
   at = skipVar(bytes, at); // lifetimes
+  const [nOutlives, afterOutlives] = readVar(bytes, at); // lifetime outlives bounds (v32)
+  at = afterOutlives;
+  for (let i = 0; i < nOutlives; i++) at = skipVar(bytes, at);
   const [externWord, afterExtern] = readVar(bytes, at);
   at = skipStr(bytes, afterExtern); // extern symbol
   if (externWord & 1024) {

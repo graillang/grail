@@ -282,6 +282,7 @@ struct Func {
     ret: u64,
     types: u64,
     regions: u64,
+    routlives: []u64,
     file: u64,
     pos: u64,
     raw: u64,
@@ -440,6 +441,7 @@ struct UseSite {
 struct ImplParams {
     decl: u64,
     rnames: [][]u8,
+    routlives: []u64,
     tnames: [][]u8,
     bounds: []u64,
     interfaces: [][]u64,
@@ -1230,6 +1232,7 @@ struct C {
     rnames_pos: []u64,
     rnames_own_start: u64,
     rnames_own_end: u64,
+    rbounds: []u64,
     tnames: [][]u8,
     closures: []Closure,
     fn_thunk_used: u64,
@@ -9207,6 +9210,81 @@ fn region_outlives_in(pairs: &[u64], longer: u64, shorter: u64) -> bool {
     }
     return false;
 }
+// True when any region in `srcs` equals or outlives (via `outlives`) any region in `dsts`.
+fn regions_outlive_any(outlives: &[u64], srcs: &[u64], dsts: &[u64]) -> bool {
+    for i in srcs.len() {
+        s := srcs[i];
+        if (s == 0) || (s == 18446744073709551615) {
+            continue;
+        }
+        for j in dsts.len() {
+            d := dsts[j];
+            if (d == 0) || (d == 18446744073709551615) {
+                continue;
+            }
+            if s == d {
+                return true;
+            }
+            if (outlives.len() != 0) && (s != STATIC_REGION) && region_outlives_in(outlives, s, d) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+fn require_place_static_loans(c: &mut C, place: u64) {
+    if (place == 0) || !bond_under(&mut c, place) {
+        return;
+    }
+    for i in c.bonds.len() {
+        b := c.bonds[i];
+        if (loan_live(&mut c, b.loan) != 0) && ownership::ancestor(&c.check, place, b.holder) {
+            lsrc := c.check.loans[b.loan - 1].source;
+            r := region_of(&mut c, lsrc);
+            if (r != 18446744073709551615) && !origin_outlives(&mut c, lsrc, STATIC_REGION) {
+                escape_context(&mut c, lsrc, r);
+                fail(&mut c, "borrow does not live long enough for `static` lifetime bound");
+            }
+        }
+    }
+}
+fn check_call_static_outlives(c: &mut C, outlives: &[u64], first: u64, args: &[u64]) {
+    if outlives.len() == 0 {
+        return;
+    }
+    for i in args.len() {
+        ty := c.params[first + i];
+        kind := ty_kind(&mut c, ty);
+        mut rs := type_caps(&mut c, ty, 0);
+        if kind == 7 {
+            rs = type_regions(&mut c, ty);
+        }
+        mut outer_static := false;
+        for ri in rs.len() {
+            if (rs[ri] != 0) && (rs[ri] != STATIC_REGION) && region_outlives_in(outlives, rs[ri], STATIC_REGION) {
+                outer_static = true;
+                break;
+            }
+        }
+        if outer_static {
+            require_place_static_loans(&mut c, place_of(&mut c, args[i]));
+        }
+        if kind == 7 {
+            inner := ty_arg(&mut c, ty);
+            data := type_caps(&mut c, inner, 0);
+            mut inner_static := false;
+            for ri in data.len() {
+                if (data[ri] != 0) && (data[ri] != STATIC_REGION) && region_outlives_in(outlives, data[ri], STATIC_REGION) {
+                    inner_static = true;
+                    break;
+                }
+            }
+            if inner_static {
+                require_place_static_loans(&mut c, target_of(&mut c, args[i]));
+            }
+        }
+    }
+}
 fn writeback_allows(c: &mut C, allowed: &[u64], loan: u64) -> bool {
     origin := c.check.loans[loan - 1].source;
     r := region_of(&mut c, origin);
@@ -9416,11 +9494,14 @@ fn call_bonds(
     result: Val,
     first: u64,
     args: &[u64],
-    capture_type: u64
+    capture_type: u64,
+    f_idx: u64
 ) {
     if c.raw != 0 {
         return;
     }
+    outlives := if f_idx != NO_TYPE { copy_numbers(&c.funcs[f_idx].routlives) } else { []u64() };
+    check_call_static_outlives(&mut c, &outlives, first, args);
     captures := type_caps(&mut c, capture_type, 0);
     holder := place_of(&mut c, result.t);
     resultkind := ty_kind(&mut c, result.ty);
@@ -9455,7 +9536,7 @@ fn call_bonds(
         if kind == 7 {
             rs = type_regions(&mut c, ty);
         }
-        if intersects(&rs, &captures) {
+        if regions_outlive_any(&outlives, &rs, &captures) {
             mut role := aggregate.u64();
             if (kind == 7) && ((resultkind == 7)
                 || (((resultkind == 5) || (resultkind == 27)) && (ty_mode(&mut c, result.ty) != 0) && (ty_mode(&mut c, ty) == 0))) {
@@ -9466,7 +9547,7 @@ fn call_bonds(
         if kind == 7 {
             inner := ty_arg(&mut c, ty);
             data := type_caps(&mut c, inner, 0);
-            if intersects(&data, &captures) {
+            if regions_outlive_any(&outlives, &data, &captures) {
                 storage := target_of(&mut c, slot);
                 return_bonds(&mut c, storage, holder, aggregate.u64());
             }
@@ -9673,6 +9754,7 @@ fn call_writebacks(
     if c.raw != 0 {
         return;
     }
+    outlives := if f != NO_TYPE { copy_numbers(&c.funcs[f].routlives) } else { []u64() };
     for i in args.len() {
         formal := c.params[first + i];
         k := ty_kind(&mut c, formal);
@@ -9708,7 +9790,8 @@ fn call_writebacks(
                     direct_unnamed := (j != i) && unnamed
                         && ((inner_borrows && arg_borrows) || ((kind != 7) && inner_hides && arg_hides));
                     direct_hidden := (j != i) && (kind != 7) && inner_hides && arg_hides;
-                    if intersects(&rs, &caps) || direct_unnamed || direct_hidden {
+                    direct_match := regions_outlive_any(&outlives, &caps, &rs);
+                    if direct_match || direct_unnamed || direct_hidden {
                         source := place_of(&mut c, argument);
                         mut lent_cb := false;
                         if (kind == 20) && lent_parameter(&mut c, ty) && ((ty_mode(&mut c, ty) & CLOSURE_BOXED) == 0) {
@@ -9720,7 +9803,7 @@ fn call_writebacks(
                                 lent_cb = true;
                             }
                         }
-                        if lent_cb && !intersects(&rs, &caps) {
+                        if lent_cb && !direct_match {
                             callback_bonds(&mut c, source, destination, storage);
                         } else {
                             writeback_source(&mut c, destination, storage, source);
@@ -9739,7 +9822,7 @@ fn call_writebacks(
                         indirect_unnamed := (j != i) && unnamed && !distinct_closures
                             && ((inner_borrows && (j_inner_has_ref || j_inner_hides)) || (inner_hides && j_inner_hides));
                         indirect_hidden := (j != i) && inner_hides && j_inner_hides && !distinct_closures;
-                        if (j != i) && (intersects(&rs, &data) || indirect_unnamed || indirect_hidden) {
+                        if (j != i) && (regions_outlive_any(&outlives, &data, &rs) || indirect_unnamed || indirect_hidden) {
                             mut source := target_of(&mut c, argument);
                             seed_storage(&mut c, source, act_inner);
                             if (region_of(&mut c, source) == 18446744073709551615)
@@ -32641,6 +32724,7 @@ fn builtin_drop_interface(c: &mut C) {
                 ret: 1,
                 types: 1,
                 regions: 1,
+                routlives: []u64(),
                 file: 0,
                 pos: 0,
                 raw: 0,
@@ -32706,6 +32790,7 @@ fn builtin_ordinal_interface(c: &mut C) {
                 ret: 0,
                 types: 1,
                 regions: 0,
+                routlives: []u64(),
                 file: 0,
                 pos: 0,
                 raw: 0,
@@ -33787,6 +33872,10 @@ fn lifetime_parameters_mode(c: &mut C, with_impl: bool) {
     c.rnames_pos.clear();
     c.rnames_own_start = 0;
     c.rnames_own_end = 0;
+    c.rbounds.clear();
+    mut pending_rb_lhs := []u64();
+    mut pending_rb_name := [][]u8();
+    mut pending_rb_at := []u64();
     c.tnames.clear();
     c.type_bounds.clear();
     c.type_interfaces.clear();
@@ -34100,11 +34189,53 @@ fn lifetime_parameters_mode(c: &mut C, with_impl: bool) {
                 c.rnames_used.push(0);
                 c.rnames_pos.push(at_param);
                 c.rnames_own_end = c.rnames.len();
+                lhs_r := c.rnames.len();
+                if eat(&mut c, ":") {
+                    while true {
+                        bat := c.pos;
+                        bn := ident(&mut c);
+                        if (64 < bn[0]) && (bn[0] < 91) {
+                            fail_at(&mut c, bat, "lifetime outlives bound expects a lifetime parameter or `static`, not a type");
+                        }
+                        pending_rb_lhs.push(lhs_r);
+                        pending_rb_name.push(bn);
+                        pending_rb_at.push(bat);
+                        if !eat(&mut c, "+") {
+                            break;
+                        }
+                    }
+                }
             }
             if eat(&mut c, ">") {
                 break;
             }
             expect(&mut c, ",");
+        }
+        for bi in pending_rb_lhs.len() {
+            lhs_r := pending_rb_lhs[bi];
+            bn := &pending_rb_name[bi];
+            bat := pending_rb_at[bi];
+            mut rhs_r: u64 = 0;
+            if same(bn, "static") {
+                rhs_r = STATIC_REGION;
+            } else {
+                for ri in c.rnames.len() {
+                    if same(&c.rnames[ri], bn) {
+                        rhs_r = ri + 1;
+                        if ri < c.rnames_used.len() {
+                            c.rnames_used[ri] = 1;
+                        }
+                        break;
+                    }
+                }
+                if rhs_r == 0 {
+                    mut msg := copy_bytes("unknown lifetime `");
+                    push_bytes(&mut msg, bn);
+                    push_bytes(&mut msg, "` in outlives bound");
+                    fail_at(&mut c, bat, msg);
+                }
+            }
+            add_outlives_pair(&mut c.rbounds, lhs_r, rhs_r);
         }
     }
     return;
@@ -43157,6 +43288,7 @@ fn extern_declaration(c: &mut C, pass: u64, public: u64) {
                 ret: ret,
                 types: 0,
                 regions: 0,
+                routlives: []u64(),
                 file: c.file,
                 pos: position,
                 raw: c.raw,
@@ -45402,6 +45534,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         rnames_pos: []u64(),
         rnames_own_start: 0,
         rnames_own_end: 0,
+        rbounds: []u64(),
         tnames: [][]u8(),
         closures: par_clone_closures(&s.closures),
         fn_thunk_used: s.fn_thunk_used,
@@ -47348,7 +47481,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
     c.move_file.clear();
     c.origins.clear();
     c.lazy_field_loans.clear();
-    c.cur_outlives.clear();
+    c.cur_outlives = copy_numbers(&c.rbounds);
     c.loop_frames.clear();
     c.defers.clear();
     c.in_defer = 0;
@@ -47769,6 +47902,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
                     ret: ret,
                     types: typecount,
                     regions: c.rnames.len(),
+                    routlives: copy_numbers(&c.rbounds),
                     file: file,
                     pos: position,
                     raw: raw,
@@ -49245,6 +49379,7 @@ fn interface_declaration(c: &mut C, pass: u64) {
                     ret: ret,
                     types: method_types,
                     regions: regions,
+                    routlives: copy_numbers(&c.rbounds),
                     file: c.file,
                     pos: header,
                     raw: 0,
@@ -50241,6 +50376,7 @@ fn inherent_type_key(c: &mut C, ty: u64, pass: u64) -> u64 {
                 ImplParams {
                     decl: key,
                     rnames: copy_names(&c.rnames),
+                    routlives: copy_numbers(&c.rbounds),
                     tnames: copy_names(&c.tnames),
                     bounds: copy_numbers(&c.type_bounds),
                     interfaces: copy_constraints(&c.type_interfaces),
@@ -50309,6 +50445,7 @@ fn prepend_impl_params(c: &mut C) {
     }
     p := &c.impl_params[r - 1];
     mut rn := copy_names(&p.rnames);
+    mut rb := copy_numbers(&p.routlives);
     mut tn := copy_names(&p.tnames);
     mut bd := copy_numbers(&p.bounds);
     mut it := copy_constraints(&p.interfaces);
@@ -50355,7 +50492,19 @@ fn prepend_impl_params(c: &mut C) {
     for i in own_i.len() {
         it.push(copy_numbers(&own_i[i]));
     }
+    for ri in c.rbounds.len() / 2 {
+        mut lo := c.rbounds[2 * ri];
+        mut sh := c.rbounds[2 * ri + 1];
+        if (lo != 0) && (lo != STATIC_REGION) {
+            lo += r_shift;
+        }
+        if (sh != 0) && (sh != STATIC_REGION) {
+            sh += r_shift;
+        }
+        add_outlives_pair(&mut rb, lo, sh);
+    }
     c.rnames = rn;
+    c.rbounds = rb;
     c.tnames = tn;
     c.type_bounds = bd;
     c.type_interfaces = it;
@@ -50595,6 +50744,7 @@ fn implementation(c: &mut C, pass: u64) {
                             ImplParams {
                                 decl: owner,
                                 rnames: copy_names(&c.rnames),
+                                routlives: copy_numbers(&c.rbounds),
                                 tnames: copy_names(&c.tnames),
                                 bounds: copy_numbers(&c.type_bounds),
                                 interfaces: copy_constraints(&c.type_interfaces),
@@ -50660,6 +50810,7 @@ fn implementation(c: &mut C, pass: u64) {
         return;
     }
     c.rnames = [][]u8();
+    c.rbounds = []u64();
     c.tnames = [][]u8();
     c.type_bounds = []u64();
     c.type_interfaces = [][]u64();
@@ -50670,6 +50821,7 @@ fn implementation(c: &mut C, pass: u64) {
         resolve_callable_bounds(&mut c);
     }
     impl_rnames := copy_names(&c.rnames);
+    impl_rbounds := copy_numbers(&c.rbounds);
     impl_tnames := copy_names(&c.tnames);
     impl_bounds := copy_numbers(&c.type_bounds);
     resolve_callable_bounds(&mut c);
@@ -50812,6 +50964,7 @@ fn implementation(c: &mut C, pass: u64) {
                     ImplParams {
                         decl: generic_impl_key(id),
                         rnames: copy_names(&impl_rnames),
+                        routlives: copy_numbers(&impl_rbounds),
                         tnames: copy_names(&impl_tnames),
                         bounds: copy_numbers(&impl_bounds),
                         interfaces: copy_constraints(&impl_ifaces),
@@ -76876,7 +77029,7 @@ fn emit_resolved_call(
                 res := exchange_into(&mut c, val(args[0], argtypes[0]), val(args[1], argtypes[1]));
                 move_out(&mut c, val(args[0], argtypes[0]));
                 captured_bonds(&mut c, res, f - 1, c.funcs[f - 1].first, &map, &sources, &argtypes);
-                call_bonds(&mut c, res, first, &sources, signature_ret);
+                call_bonds(&mut c, res, first, &sources, signature_ret, f - 1);
                 return res;
             }
         }
@@ -77181,7 +77334,7 @@ fn emit_resolved_call(
     call_writebacks(&mut c, f - 1, c.funcs[f - 1].first, first, &sources, &argtypes);
     // Before call_bonds, whose close_loans ends the loans of arguments the call consumed.
     captured_bonds(&mut c, val(slot, ret), f - 1, c.funcs[f - 1].first, &map, &sources, &argtypes);
-    call_bonds(&mut c, val(slot, ret), first, &sources, signature_ret);
+    call_bonds(&mut c, val(slot, ret), first, &sources, signature_ret, f - 1);
     return val(slot, ret);
 }
 // A generic result can hold its arguments' loans (validate_return allows the same lifetimes).
@@ -78566,7 +78719,7 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
         result := ffi_emit_call(&mut c, &args, &signature, &signature, resulttype, "", target, ty_mode(&mut c, ty) & CALL_BOUNDS);
         rslot := result.t;
         call_writebacks(&mut c, NO_TYPE, first, first, &sources, &types);
-        call_bonds(&mut c, val(rslot, resulttype), first, &sources, resulttype);
+        call_bonds(&mut c, val(rslot, resulttype), first, &sources, resulttype, NO_TYPE);
         release_temporary(&mut c, input);
         return val(rslot, resulttype);
     }
@@ -78709,7 +78862,7 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
         // Calling through a function value follows the same argument rule as a named call.
         captured_bonds(&mut c, val(slot, resulttype), NO_TYPE, first, &[]u64(), &sources, &types);
     }
-    call_bonds(&mut c, val(slot, resulttype), first, &sources, resulttype);
+    call_bonds(&mut c, val(slot, resulttype), first, &sources, resulttype, NO_TYPE);
     if once {
         // What the body did not give away is dropped now, and the closure is gone.
         once_mark_invoked(&mut c, input);
@@ -117527,6 +117680,7 @@ fn host_fn(c: &mut C, name: &[u8], ret: u64) {
                 ret: ret,
                 types: 0,
                 regions: 0,
+                routlives: []u64(),
                 file: 0,
                 pos: 0,
                 raw: 0,
@@ -119123,7 +119277,8 @@ pub fn source_digest(data: &[u8]) -> []u8 {
 // witnesses) beside its declared claims; the module facts record is gone (runtime.facts keeps it).
 // Version 28: execution bit 128 records an explicit panic on this stack even
 // when the owner that would be abandoned lives in a different module.
-const IFACE_VERSION: u64 = 31;
+// Version 32: function and impl-parameter records carry lifetime outlives bounds (`b: a`).
+const IFACE_VERSION: u64 = 32;
 const IFACE_TAG_MODULE: u64 = 1;
 const IFACE_TAG_TRAILER: u64 = 2;
 const IFACE_TAG_LINK: u64 = 3;
@@ -120358,6 +120513,7 @@ fn iface_enc_impl_params(c: &mut C, out: &mut []u8, deps: &mut []u64, owner: u64
     for i in lifetimes {
         iface_ws(&mut out, p.rnames[i]);
     }
+    iface_w_num_list(&mut out, &p.routlives);
     mut reqs := [][]u64();
     for i in p.interfaces.len() {
         reqs.push(copy_numbers(&p.interfaces[i]));
@@ -120544,6 +120700,7 @@ fn iface_enc_fn(c: &mut C, index: u64, deps: &mut []u64, text: &mut []u8) -> []u
     iface_w1(&mut body_bytes, public);
     iface_wv(&mut body_bytes, types);
     iface_wv(&mut body_bytes, regions);
+    iface_w_num_list(&mut body_bytes, &c.funcs[index].routlives);
     // Bit 8 of the extern word: the function is `$blocking extern "C"` (ffi_blocking), so a caller in
     // another module hands its worker off too.
     mut ext_word := ext;
@@ -122681,6 +122838,7 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
     public := iface_r1(&mut p);
     types := iface_rv(&mut p);
     regions := iface_rv(&mut p);
+    routlives := iface_r_num_list(&mut p);
     ext_word := iface_rv(&mut p);
     ext := ext_word & 255;
     symbol := iface_rs(&mut p);
@@ -122758,6 +122916,21 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
     if p.phase == 0 {
         iface_rt_num(&mut p, " public=", public);
         iface_rt_num(&mut p, " lifetimes=", regions);
+        if routlives.len() != 0 {
+            push_bytes(&mut p.rtext, " outlives=");
+            for oi in routlives.len() / 2 {
+                if oi != 0 {
+                    p.rtext.push(44);
+                }
+                decimal(&mut p.rtext, routlives[2 * oi]);
+                p.rtext.push(58);
+                if routlives[2 * oi + 1] == STATIC_REGION {
+                    push_bytes(&mut p.rtext, "static");
+                } else {
+                    decimal(&mut p.rtext, routlives[2 * oi + 1]);
+                }
+            }
+        }
         if ext != 0 {
             iface_rt_num(&mut p, " extern=", ext);
             if (ext_word & 256) != 0 {
@@ -122993,6 +123166,7 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
         ret: ret,
         types: types,
         regions: regions,
+        routlives: routlives,
         file: source_index,
         pos: 0,
         raw: raw_flag,
@@ -123202,6 +123376,7 @@ fn iface_r_impl_params(c: &mut C, p: &mut IR, key_params: u64, key_plain: u64) -
     for _ in nlifetimes {
         rnames.push(iface_rs(&mut p));
     }
+    routlives := iface_r_num_list(&mut p);
     if p.phase == 0 {
         push_bytes(&mut p.rtext, "=");
         decimal(&mut p.rtext, ntypes);
@@ -123255,6 +123430,7 @@ fn iface_r_impl_params(c: &mut C, p: &mut IR, key_params: u64, key_plain: u64) -
             ImplParams {
                 decl: key,
                 rnames: rnames,
+                routlives: routlives,
                 tnames: tnames,
                 bounds: bounds,
                 interfaces: reqs,
@@ -123319,6 +123495,7 @@ fn iface_rec_inherent_type(c: &mut C, p: &mut IR, home: &[u8], source_index: u64
                     ImplParams {
                         decl: key,
                         rnames: [][]u8(),
+                        routlives: []u64(),
                         tnames: [][]u8(),
                         bounds: []u64(),
                         interfaces: [][]u64(),
@@ -126862,6 +127039,7 @@ pub fn run_compiler() -> u64 {
         rnames_pos: []u64(),
         rnames_own_start: 0,
         rnames_own_end: 0,
+        rbounds: []u64(),
         tnames: [][]u8(),
         closures: []Closure(),
         fn_thunk_used: 0,
