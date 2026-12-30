@@ -21150,6 +21150,14 @@ fn pv_add(facts: &mut []Atom, rel: u64, a: &[u8], b: &[u8], k: i64) {
     facts.push(Atom { rel: rel, a: copy_bytes(a), b: copy_bytes(b), k: k, ao: 0, bo: 0 });
     return;
 }
+fn pv_has_exact(facts: &[Atom], rel: u64, a: &[u8], b: &[u8], k: i64) -> bool {
+    for i in facts.len() {
+        if (facts[i].rel == rel) && (facts[i].k == k) && same(facts[i].a, a) && same(facts[i].b, b) {
+            return true;
+        }
+    }
+    return false;
+}
 // Whether a term is `name` or something reached through it: `name.len`, `name.field`,
 // `name.field.len`, and an opaque term over any of those (`name+1`, `name.len-1`), whose value
 // changes when its base does.
@@ -24295,22 +24303,24 @@ fn pv_ir_add_all(c: &mut C, atoms: &[Atom]) {
     if !pv_ir_live(&c) {
         return;
     }
-    mut has_ne := false;
+    mut new_ne := []u64();
     for i in atoms.len() {
         x := &atoms[i];
-        pv_add(&mut c.pv_facts, x.rel, x.a, x.b, x.k);
-        if x.rel == 6 { has_ne = true; }
+        if !pv_has_exact(&c.pv_facts, x.rel, x.a, x.b, x.k) {
+            pv_add(&mut c.pv_facts, x.rel, x.a, x.b, x.k);
+            if x.rel == 6 { new_ne.push(i); }
+        }
     }
-    if has_ne {
+    if new_ne.len() != 0 {
         mut cur := []Atom();
-        pv_ir_read(&mut c, &mut cur);
-        for i in atoms.len() {
-            x := &atoms[i];
-            if (x.rel == 6) && (x.a.len() != 0) && (x.b.len() != 0) && !pv_float_term(&mut c, x.a) && !pv_float_term(&mut c, x.b) {
-                if pv_holds_c(&mut c, &cur, 1, x.a, x.b, x.k) {
+        copy_atoms(&c.pv_facts, &mut cur);
+        for ni in new_ne.len() {
+            x := &atoms[new_ne[ni]];
+            if (x.a.len() != 0) && (x.b.len() != 0) && !pv_float_term(&mut c, x.a) && !pv_float_term(&mut c, x.b) {
+                if !pv_has_exact(&c.pv_facts, 0, x.a, x.b, x.k) && pv_holds_c(&mut c, &cur, 1, x.a, x.b, x.k) {
                     pv_add(&mut c.pv_facts, 0, x.a, x.b, x.k);
                 }
-                if pv_holds_c(&mut c, &cur, 1, x.b, x.a, 0 - x.k) {
+                if !pv_has_exact(&c.pv_facts, 0, x.b, x.a, 0 - x.k) && pv_holds_c(&mut c, &cur, 1, x.b, x.a, 0 - x.k) {
                     pv_add(&mut c.pv_facts, 0, x.b, x.a, 0 - x.k);
                 }
             }
@@ -107981,6 +107991,7 @@ fn block(c: &mut C) {
     // How this block ends (`tail_mode`): taken here, so a block nested in it starts as a statement
     // block unless the construct that opens it hands the mode on.
     mode := types::replace(&mut c.tail_mode, 0);
+    cap_here := types::replace(&mut c.pv_cap_on, 0);
     end := block_end(&mut c, c.pos);
     oldend := c.scope_end;
     c.scope_end = end;
@@ -108044,7 +108055,7 @@ fn block(c: &mut C) {
         c.local_items.pop() ?? panic("local_items is not empty");
     }
     c.local_scope_mod = old_lscope;
-    if (c.pv_cap_on != 0) && (c.terminated == 0) && pv_ir_live(&c) {
+    if (cap_here != 0) && (c.terminated == 0) && pv_ir_live(&c) {
         mut cap_a := []Atom();
         pv_ir_read(&mut c, &mut cap_a);
         c.pv_cap_atoms = cap_a;
@@ -114567,7 +114578,12 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
             // On the `else` path, `then` never ran: seed pre-`if` facts into `else`'s local scope
             // so facts killed by writes inside `then` remain available inside `else`.
             mut else_seed := []Atom();
-            copy_atoms(&pre_if_atoms, &mut else_seed);
+            for pi in pre_if_atoms.len() {
+                pa := &pre_if_atoms[pi];
+                if !pv_has_exact(&c.pv_facts, pa.rel, pa.a, pa.b, pa.k) {
+                    pv_add(&mut else_seed, pa.rel, pa.a, pa.b, pa.k);
+                }
+            }
             for gi in gains.len() {
                 pv_add(&mut else_seed, gains[gi].rel, gains[gi].a, gains[gi].b, gains[gi].k);
             }
@@ -114629,7 +114645,8 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
             if (yt == 0) && (nt != 0) {
                 for ti in then_atoms.len() {
                     ta := &then_atoms[ti];
-                    if (ta.rel <= 2) && pv_term_alive(&mut c, ta.a) && pv_term_alive(&mut c, ta.b)
+                    if (ta.rel <= 2) && !pv_has_exact(&cur_j, ta.rel, ta.a, ta.b, ta.k)
+                        && pv_term_alive(&mut c, ta.a) && pv_term_alive(&mut c, ta.b)
                         && !pv_holds_c(&mut c, &cur_j, ta.rel, ta.a, ta.b, ta.k) {
                         pv_add(&mut c.pv_facts, ta.rel, ta.a, ta.b, ta.k);
                     }
@@ -114637,7 +114654,8 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
             } else if (yt != 0) && (nt == 0) && else_has_cap {
                 for ei in else_atoms.len() {
                     ea := &else_atoms[ei];
-                    if (ea.rel <= 2) && pv_term_alive(&mut c, ea.a) && pv_term_alive(&mut c, ea.b)
+                    if (ea.rel <= 2) && !pv_has_exact(&cur_j, ea.rel, ea.a, ea.b, ea.k)
+                        && pv_term_alive(&mut c, ea.a) && pv_term_alive(&mut c, ea.b)
                         && !pv_holds_c(&mut c, &cur_j, ea.rel, ea.a, ea.b, ea.k) {
                         pv_add(&mut c.pv_facts, ea.rel, ea.a, ea.b, ea.k);
                     }
@@ -114647,9 +114665,10 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
                 // atoms in `then_atoms` implied by `else_atoms`+`else_lins`.
                 for ei in else_atoms.len() {
                     ea := &else_atoms[ei];
-                    if (ea.rel > 2) || !pv_term_alive(&mut c, ea.a) || !pv_term_alive(&mut c, ea.b) { continue; }
+                    if (ea.rel > 2) || pv_has_exact(&cur_j, ea.rel, ea.a, ea.b, ea.k) { continue; }
+                    if !pv_term_alive(&mut c, ea.a) || !pv_term_alive(&mut c, ea.b) { continue; }
                     if pv_holds_c(&mut c, &cur_j, ea.rel, ea.a, ea.b, ea.k) { continue; }
-                    mut in_then := pv_holds_c(&mut c, &then_atoms, ea.rel, ea.a, ea.b, ea.k);
+                    mut in_then := pv_has_exact(&then_atoms, ea.rel, ea.a, ea.b, ea.k) || pv_holds_c(&mut c, &then_atoms, ea.rel, ea.a, ea.b, ea.k);
                     if !in_then && (ea.rel <= 1) && (ea.a.len() != 0) && (ea.b.len() != 0) && !pv_digits(ea.a) && !pv_digits(ea.b) {
                         mut lok := true;
                         la := LinExpr { vars: [][]u8[ea.a.clone()], coefs: []i64[1], konst: 0 };
@@ -114664,8 +114683,9 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
                 for ti in then_atoms.len() {
                     ta := &then_atoms[ti];
                     if (ta.rel > 2) || !pv_term_alive(&mut c, ta.a) || !pv_term_alive(&mut c, ta.b) { continue; }
-                    if !pv_holds_c(&mut c, &cur_j, ta.rel, ta.a, ta.b, ta.k) {
-                        mut in_else := pv_holds_c(&mut c, &else_atoms, ta.rel, ta.a, ta.b, ta.k);
+                    ta_in_cur := pv_has_exact(&cur_j, ta.rel, ta.a, ta.b, ta.k);
+                    if !ta_in_cur && !pv_holds_c(&mut c, &cur_j, ta.rel, ta.a, ta.b, ta.k) {
+                        mut in_else := pv_has_exact(&else_atoms, ta.rel, ta.a, ta.b, ta.k) || pv_holds_c(&mut c, &else_atoms, ta.rel, ta.a, ta.b, ta.k);
                         if !in_else && (ta.rel <= 1) && (ta.a.len() != 0) && (ta.b.len() != 0) && !pv_digits(ta.a) && !pv_digits(ta.b) {
                             mut lok := true;
                             la := LinExpr { vars: [][]u8[ta.a.clone()], coefs: []i64[1], konst: 0 };
@@ -114683,8 +114703,10 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
                         for tj in then_atoms.len() {
                             tb := &then_atoms[tj];
                             if (tb.rel > 1) || !same(tb.a, ta.b) || same(tb.b, ta.a) || !pv_term_alive(&mut c, tb.b) { continue; }
+                            if ta_in_cur && pv_has_exact(&cur_j, tb.rel, tb.a, tb.b, tb.k) { continue; }
+                            if pv_has_exact(&cur_j, tb.rel, ta.a, tb.b, tb.k) { continue; }
                             if pv_holds_c(&mut c, &cur_j, tb.rel, ta.a, tb.b, tb.k) { continue; }
-                            mut in_else2 := pv_holds_c(&mut c, &else_atoms, tb.rel, ta.a, tb.b, tb.k);
+                            mut in_else2 := pv_has_exact(&else_atoms, tb.rel, ta.a, tb.b, tb.k) || pv_holds_c(&mut c, &else_atoms, tb.rel, ta.a, tb.b, tb.k);
                             if !in_else2 && (tb.b.len() != 0) && !pv_digits(ta.a) && !pv_digits(tb.b) {
                                 mut lok2 := true;
                                 la2 := LinExpr { vars: [][]u8[ta.a.clone()], coefs: []i64[1], konst: 0 };
