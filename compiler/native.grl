@@ -1250,6 +1250,7 @@ struct C {
     // hint says NO_TYPE itself; this says whether a hint was given, which a hint that fixes nothing
     // does not tell apart from no hint.
     hint_set: u64,
+    box_closure_hint: u64,
     inherent: u64,
     // Inherent impls whose owner is a written type rather than a declaration of the module
     // (`impl u8[] { ... }`, `impl<T> T[] { ... }`): the owner type of each, in source order. The key
@@ -16662,6 +16663,10 @@ fn find_deprecated(c: &C, kind: u64, module: &[u8], name: &[u8]) -> u64 {
 }
 // Emit a non-fatal compiler warning at token `pos`, preserving `c.out` (the emitted code stream).
 fn warn_at(c: &mut C, pos: u64, code: &[u8], msg: &[u8], help: &[u8]) {
+    warn_at_labeled(&mut c, pos, code, msg, help, 0, "");
+    return;
+}
+fn warn_at_labeled(c: &mut C, pos: u64, code: &[u8], msg: &[u8], help: &[u8], label_pos: u64, label_text: &[u8]) {
     // Bundled standard-library files compiled as dependencies of a user program never emit
     // warnings or trip the user's `--deny-warnings` in either modular or `--no-cache` mode.
     if ((c.no_entry != 0) || (c.file >= c.mod_base)) && (in_std_file(&mut c, c.file) != 0) {
@@ -16688,7 +16693,8 @@ fn warn_at(c: &mut C, pos: u64, code: &[u8], msg: &[u8], help: &[u8]) {
         span = 60;
     }
     base := diag_offset(&c);
-    here := diag_pos(diag_source(&c), base + st);
+    abs_st := base + st;
+    here := diag_pos(diag_source(&c), abs_st);
     path := file_path(&mut c, if base != 0 { hole_site(&c).source } else { c.file });
     mut key := copy_bytes(path);
     key.push(58);
@@ -16710,7 +16716,25 @@ fn warn_at(c: &mut C, pos: u64, code: &[u8], msg: &[u8], help: &[u8]) {
     saved_out := types::take(&mut c.out);
     saved_quiet := types::replace(&mut c.quiet, 0);
     mir_bridge::suspend(&mut c.mb);
-    width := diag_digits(here.line);
+    mut width := diag_digits(here.line);
+    mut has_label := false;
+    mut lbl_start := 0;
+    mut lbl_end := 0;
+    mut lbl_pos_info := here;
+    mut labels := []DiagLabel();
+    if (label_text.len() != 0) && (base == 0) && (label_pos < c.toks.len()) {
+        lb := diag_label_bytes(&c, c.file, label_pos);
+        if lb.2 && (lb.0 != abs_st) {
+            has_label = true;
+            lbl_start = lb.0;
+            lbl_end = lb.1;
+            lbl_pos_info = diag_pos(diag_source(&c), lbl_start);
+            if width < diag_digits(lbl_pos_info.line) {
+                width = diag_digits(lbl_pos_info.line);
+            }
+            labels.push(DiagLabel { pos: label_pos, file: c.file, text: label_text.to_vec() });
+        }
+    }
     if code.len() == 0 {
         o(&mut c, "warning: ");
     } else {
@@ -16732,7 +16756,30 @@ fn warn_at(c: &mut C, pos: u64, code: &[u8], msg: &[u8], help: &[u8]) {
     c.out.push(10);
     diag_gutter(&mut c, width);
     c.out.push(10);
-    diag_excerpt(&mut c, width, &here, span, 94, "");
+    if has_label {
+        mut lspan := lbl_end - lbl_start;
+        if lspan == 0 {
+            lspan = 1;
+        }
+        if 60 < lspan {
+            lspan = 60;
+        }
+        if lbl_start < abs_st {
+            diag_excerpt(&mut c, width, &lbl_pos_info, lspan, 45, label_text);
+            if lbl_pos_info.line + 1 < here.line {
+                o(&mut c, "...\n");
+            }
+            diag_excerpt(&mut c, width, &here, span, 94, "");
+        } else {
+            diag_excerpt(&mut c, width, &here, span, 94, "");
+            if here.line + 1 < lbl_pos_info.line {
+                o(&mut c, "...\n");
+            }
+            diag_excerpt(&mut c, width, &lbl_pos_info, lspan, 45, label_text);
+        }
+    } else {
+        diag_excerpt(&mut c, width, &here, span, 94, "");
+    }
     mut helps := [][]u8();
     if help.len() != 0 {
         helps.push(copy_bytes(help));
@@ -16750,7 +16797,7 @@ fn warn_at(c: &mut C, pos: u64, code: &[u8], msg: &[u8], help: &[u8]) {
         if p < c.toks.len() {
             token_width = c.toks[p].end - st;
         }
-        diag_record_sev(&mut c, "warning", path, here, token_width, code, msg, &[]DiagLabel(), &helps);
+        diag_record_sev(&mut c, "warning", path, here, token_width, code, msg, &labels, &helps);
     } else {
         c.out.push(10);
         c.warn_keys.push(key.clone());
@@ -45544,6 +45591,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         hint_ret: s.hint_ret,
         hint_env_regs: []u64(),
         hint_set: s.hint_set,
+        box_closure_hint: NO_TYPE,
         inherent: s.inherent,
         inherent_types: copy_numbers(&s.inherent_types),
         constants: par_clone_constants(&s.constants),
@@ -76160,7 +76208,37 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
                         }
                     }
                 }
-                if (want == NO_TYPE) && (argi < count) && (c.raw == 0) && (kind(&mut c) == 1)
+                mut box_cb_partial := NO_TYPE;
+                is_box_new_arg := (want == NO_TYPE) && (argi < count) && (c.raw == 0)
+                    && (kind(&mut c) == 1) && is(&mut c, "Box")
+                    && (kind_at(&mut c, c.pos + 1) == 260)
+                    && is_at(&mut c, c.pos + 2, "new")
+                    && (kind_at(&mut c, c.pos + 3) == 40)
+                    && (find_local(&mut c, "Box") == 0);
+                if is_box_new_arg {
+                    formal := c.params[template_first + argi];
+                    if is_type_id(formal) && (ty_kind(&mut c, formal) == 20) && ((ty_mode(&mut c, formal) & CLOSURE_BOXED) != 0) {
+                        mut bf := formal;
+                        if (ty_mode(&mut c, bf) >> 32) != 0 {
+                            bf = with_mode(&mut c, bf, substitute_effect_mode(&mut c, 20, ty_mode(&mut c, bf), &map));
+                        }
+                        box_cb_partial = bf;
+                        if closure_at(&mut c, c.pos + 4) {
+                            if hint_map.len() != 0 {
+                                mut merged_bh := copy_numbers(&map);
+                                for hi in merged_bh.len() {
+                                    if (merged_bh[hi] == NO_TYPE) && (hi < hint_map.len()) {
+                                        merged_bh[hi] = hint_map[hi];
+                                    }
+                                }
+                                closure_hint(&mut c, bf, &merged_bh);
+                            } else {
+                                closure_hint(&mut c, bf, &map);
+                            }
+                        }
+                    }
+                }
+                if !is_box_new_arg && (want == NO_TYPE) && (argi < count) && (c.raw == 0) && (kind(&mut c) == 1)
                     && ((kind_at(&mut c, c.pos + 1) == 44) || (kind_at(&mut c, c.pos + 1) == 41)
                         || (kind_at(&mut c, c.pos + 1) == 260)
                         || ((kind_at(&mut c, c.pos + 1) == 60) && (find_local(&mut c, tok_text(&mut c, c.pos)) == 0))) {
@@ -76183,7 +76261,9 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
                 if c.funcs[f - 1].strict != 0 {
                     c.strict_arg = 1;
                 }
+                old_bch := types::replace(&mut c.box_closure_hint, box_cb_partial);
                 v = expr_expected(&mut c, 0, want);
+                c.box_closure_hint = old_bch;
                 c.strict_arg = old_sarg;
             }
             c.lent_arg_at = 0;
@@ -80598,8 +80678,15 @@ fn nested_text_ok(c: &mut C, ty0: u64, depth: u64) -> bool {
         }
     }
     did := find_interface(&c, "debug", "Debug");
-    if (did != 0) && (find_implementation(&mut c, did, ty) != 0) {
-        return true;
+    if (did != 0) && (c.headers_complete != 0) {
+        dimpl := find_implementation(&mut c, did, ty);
+        if dimpl != 0 {
+            if dimpl != c.current_impl {
+                return true;
+            }
+        } else if satisfies_interface(&mut c, ty, did) {
+            return true;
+        }
     }
     return record_text_ok(&mut c, ty, depth);
 }
@@ -80886,10 +80973,11 @@ fn format_arg(c: &mut C, acc: u64, input: Val) -> bool {
     original := input.t;
     inty := input.ty;
     value := deref(&mut c, input);
-    mut k := ty_kind(&mut c, value.ty);
+    bty := base_type(&mut c, value.ty);
+    mut k := ty_kind(&mut c, bty);
     observe(&mut c, value.t);
     kind0 := k;
-    shown := show_value(&mut c, original, inty, value.ty);
+    shown := show_value(&mut c, original, inty, bty);
     if shown.ty != NO_TYPE {
         invoke(&mut c, "rt_fmt_seq", two(acc, shown.t));
         release_temporary(&mut c, shown.t);
@@ -80897,7 +80985,7 @@ fn format_arg(c: &mut C, acc: u64, input: Val) -> bool {
     }
     if k == 21 {
         mut f := "rt_fmt_f64";
-        if is_f32(&mut c, value.ty) {
+        if is_f32(&mut c, bty) {
             f = "rt_fmt_f32";
         }
         invoke(&mut c, f.bytes(), two(acc, value.t));
@@ -80908,12 +80996,12 @@ fn format_arg(c: &mut C, acc: u64, input: Val) -> bool {
         k = 0;
     }
     if (k == 6) || (k == 27) {
-        code := element_code(&mut c, value.ty);
+        code := element_code(&mut c, bty);
         if code != 0 {
             cv := imm(&mut c, code);
             invoke(&mut c, "rt_fmt_value", three(acc, value.t, cv));
             k = 0;
-        } else if record_text(&mut c, acc, value.t, value.ty, 0) {
+        } else if record_text(&mut c, acc, value.t, bty, 0) {
             k = 0;
         } else {
             print_refuse(&mut c, value.ty);
@@ -80926,7 +81014,7 @@ fn format_arg(c: &mut C, acc: u64, input: Val) -> bool {
             invoke(&mut c, "rt_fmt_bool", two(acc, value.t));
         } else {
             if k == 18 {
-                code := int_code(&mut c, value.ty);
+                code := int_code(&mut c, bty);
                 cv := imm(&mut c, code);
                 invoke(&mut c, "rt_fmt_int", three(acc, value.t, cv));
             } else {
@@ -80934,7 +81022,7 @@ fn format_arg(c: &mut C, acc: u64, input: Val) -> bool {
                     invoke(&mut c, "rt_fmt_seq", two(acc, value.t));
                 } else {
                     if k != 0 {
-                        if !record_text(&mut c, acc, value.t, value.ty, 0) {
+                        if !record_text(&mut c, acc, value.t, bty, 0) {
                             print_refuse(&mut c, value.ty);
                         }
                     }
@@ -81322,9 +81410,10 @@ fn print_value_inner(c: &mut C, input: Val, newline: u64, keep: u64) {
     original := input.t;
     inty := input.ty;
     value := deref(&mut c, input);
-    k := ty_kind(&mut c, value.ty);
+    bty := base_type(&mut c, value.ty);
+    k := ty_kind(&mut c, bty);
     observe(&mut c, value.t);
-    shown := show_value(&mut c, original, inty, value.ty);
+    shown := show_value(&mut c, original, inty, bty);
     if shown.ty != NO_TYPE {
         print_value_inner(&mut c, shown, newline, 0);
         if keep == 0 {
@@ -81335,7 +81424,7 @@ fn print_value_inner(c: &mut C, input: Val, newline: u64, keep: u64) {
     if k == 21 {
         line := imm(&mut c, newline);
         mut f := "rt_print_f64";
-        if is_f32(&mut c, value.ty) {
+        if is_f32(&mut c, bty) {
             f = "rt_print_f32";
         }
         invoke(&mut c, f.bytes(), two(value.t, line));
@@ -81353,12 +81442,12 @@ fn print_value_inner(c: &mut C, input: Val, newline: u64, keep: u64) {
         return;
     }
     if (k == 6) || (k == 27) {
-        code := element_code(&mut c, value.ty);
+        code := element_code(&mut c, bty);
         if code == 0 {
-            elem_k := ty_kind(&mut c, base_type(&mut c, ty_arg(&mut c, value.ty)));
-            if (elem_k == 7) && record_text_ok(&mut c, value.ty, 0) {
+            elem_k := ty_kind(&mut c, base_type(&mut c, ty_arg(&mut c, bty)));
+            if (elem_k == 7) && record_text_ok(&mut c, bty, 0) {
                 acc := invoke(&mut c, "rt_new", []u64());
-                record_text(&mut c, acc, value.t, value.ty, 0);
+                record_text(&mut c, acc, value.t, bty, 0);
                 line := imm(&mut c, newline);
                 invoke(&mut c, "rt_print_acc", two(acc, line));
                 if keep == 0 {
@@ -81388,14 +81477,14 @@ fn print_value_inner(c: &mut C, input: Val, newline: u64, keep: u64) {
         } else {
             if k == 18 {
                 line := imm(&mut c, newline);
-                code := int_code(&mut c, value.ty);
+                code := int_code(&mut c, bty);
                 cv := imm(&mut c, code);
                 invoke(&mut c, "rt_print_int", three(value.t, line, cv));
             } else {
                 if (k != 3) && (k != 4) && (k != 5) {
-                    if record_text_ok(&mut c, value.ty, 0) {
+                    if record_text_ok(&mut c, bty, 0) {
                         acc := invoke(&mut c, "rt_new", []u64());
-                        record_text(&mut c, acc, value.t, value.ty, 0);
+                        record_text(&mut c, acc, value.t, bty, 0);
                         line := imm(&mut c, newline);
                         invoke(&mut c, "rt_print_acc", two(acc, line));
                         if keep == 0 {
@@ -85677,6 +85766,9 @@ fn widen_to_fnmut_formal(c: &mut C, v: Val, formal: u64) -> Val {
     }
     am := ty_mode(&mut c, v.ty);
     fm := ty_mode(&mut c, formal);
+    if ((am & CLOSURE_BOXED) == 0) && ((fm & CLOSURE_BOXED) != 0) {
+        return v;
+    }
     check_callable_safety(&mut c, v.ty, formal);
     if !closure_effects_hold(&mut c, v.ty, fm) {
         return v;
@@ -85696,13 +85788,13 @@ fn widen_to_fnmut_formal(c: &mut C, v: Val, formal: u64) -> Val {
     // A framed closure (S6(A)) given for an erased formal is always converted - boxed by move_as -
     // even when the call mode and bounds already agree.
     framed_closure := closure_record(&mut c, v.ty) != v.ty;
-    if ((am & CLOSURE_CALL) == (fm & CLOSURE_CALL)) && (want == 0) && !framed_closure {
+    if ((am & CLOSURE_CALL) == (fm & CLOSURE_CALL)) && ((am & want) == want) && !framed_closure {
         return v;
     }
     result := ty_arg(&mut c, v.ty);
     regions := type_regions(&mut c, v.ty);
     args := type_args(&mut c, v.ty);
-    widened := intern_args(&mut c, 20, result, fm & (CLOSURE_CALL + CLOSURE_BOUNDS + CALL_UNSAFE + DROP_BOUNDS + CALL_BOUNDS), regions, args);
+    widened := intern_args(&mut c, 20, result, (am & CLOSURE_BOXED) | (fm & (CLOSURE_CALL + CLOSURE_BOUNDS + CALL_UNSAFE + DROP_BOUNDS + CALL_BOUNDS)), regions, args);
     affine_erasure_check(&mut c, v.ty, widened);
     return move_as(&mut c, v, widened);
 }
@@ -90955,6 +91047,7 @@ fn box_borrow(c: &mut C, value: Val, write: u64) -> Val {
 // `Box::new(expr)`: heap-allocates a single `T` (inline words for framed `T`,
 // one 8-byte word cell otherwise) and moves the operand into it.
 fn box_new_value_prec(c: &mut C, expected: u64, min_prec: u64) -> Val {
+    partial_cb := types::replace(&mut c.box_closure_hint, NO_TYPE);
     eff := unwrap_expected_or(&mut c, expected, EXPECT_BOX, 0);
     if (eff != NO_TYPE) && is_type_id(eff) && (ty_kind(&mut c, eff) == 33) {
         concrete := expr(&mut c, min_prec);
@@ -90972,17 +91065,31 @@ fn box_new_value_prec(c: &mut C, expected: u64, min_prec: u64) -> Val {
     start := c.pos;
     mut a := expr_expected(&mut c, min_prec, inner_exp);
     end := c.pos;
-    if (c.raw == 0) && (((ty_kind(&mut c, a.ty) == 20) && ((ty_mode(&mut c, a.ty) & CLOSURE_BOXED) == 0)) || (boxed_closure && (ty_kind(&mut c, a.ty) == 12))) {
+    has_cb_hint := boxed_closure || (partial_cb != NO_TYPE);
+    if (c.raw == 0) && (((ty_kind(&mut c, a.ty) == 20) && ((ty_mode(&mut c, a.ty) & CLOSURE_BOXED) == 0)) || (has_cb_hint && (ty_kind(&mut c, a.ty) == 12))) {
         // `Box::new(closure)`: an erased closure owning its environment in a box (move_as boxes a framed one).
         if ty_kind(&mut c, a.ty) == 12 {
-            unboxed := intern_args(&mut c, 20, ty_arg(&mut c, eff), ty_mode(&mut c, eff) & (18446744073709551615 - CLOSURE_BOXED), type_regions(&mut c, eff), type_args(&mut c, eff));
+            mut target_cb := eff;
+            if !boxed_closure {
+                target_cb = intern_args(&mut c, 20, ty_arg(&mut c, a.ty), ty_mode(&mut c, partial_cb), type_regions(&mut c, partial_cb), type_args(&mut c, a.ty));
+            }
+            unboxed := intern_args(&mut c, 20, ty_arg(&mut c, target_cb), ty_mode(&mut c, target_cb) & (18446744073709551615 - CLOSURE_BOXED), type_regions(&mut c, target_cb), type_args(&mut c, target_cb));
             a = adopt_value(&mut c, a, start, end, unboxed);
         }
         mut want := boxed_closure_type(&mut c, closure_as(&mut c, a.ty, a.ty));
         if boxed_closure {
             want = boxed_closure_type(&mut c, eff);
             if (same_type(&mut c, a.ty, want) == 0) && (closure_converts_box(&mut c, a.ty, want) == 0) {
-                require_type(&mut c, a.ty, want);
+                unboxed_want := intern_args(&mut c, 20, ty_arg(&mut c, want), ty_mode(&mut c, want) & (18446744073709551615 - CLOSURE_BOXED), type_regions(&mut c, want), type_args(&mut c, want));
+                require_type(&mut c, a.ty, unboxed_want);
+            }
+        } else if partial_cb != NO_TYPE {
+            pmode := ty_mode(&mut c, partial_cb);
+            pregs := if type_regions(&mut c, partial_cb).len() != 0 { type_regions(&mut c, a.ty) } else { []u64() };
+            want = boxed_closure_type(&mut c, intern_args(&mut c, 20, ty_arg(&mut c, a.ty), pmode, pregs, type_args(&mut c, a.ty)));
+            if (same_type(&mut c, a.ty, want) == 0) && (closure_converts_box(&mut c, a.ty, want) == 0) {
+                unboxed_want := intern_args(&mut c, 20, ty_arg(&mut c, want), ty_mode(&mut c, want) & (18446744073709551615 - CLOSURE_BOXED), type_regions(&mut c, want), type_args(&mut c, want));
+                require_type(&mut c, a.ty, unboxed_want);
             }
         }
         affine_erasure_check(&mut c, a.ty, want);
@@ -92670,7 +92777,11 @@ fn debug_iface_value(c: &mut C, input: u64, inty: u64, xty0: u64) -> Val {
         return val(0, NO_TYPE);
     }
     impl_id := find_implementation(&mut c, id, xty);
-    if (impl_id == 0) || (impl_id == c.current_impl) {
+    if impl_id != 0 {
+        if impl_id == c.current_impl {
+            return val(0, NO_TYPE);
+        }
+    } else if (c.headers_complete == 0) || !satisfies_interface(&mut c, xty, id) {
         return val(0, NO_TYPE);
     }
     owner := private_module(".interface_", id);
@@ -92678,8 +92789,13 @@ fn debug_iface_value(c: &mut C, input: u64, inty: u64, xty0: u64) -> Val {
     if method == 0 {
         return val(0, NO_TYPE);
     }
-    at := input;
-    aty := inty;
+    mut at := input;
+    mut aty := inty;
+    if (ty_kind(&mut c, aty) == 7) && (ty_kind(&mut c, ty_arg(&mut c, aty)) == 7) {
+        dv := deref(&mut c, val(at, aty));
+        at = dv.t;
+        aty = dv.ty;
+    }
     if (c.raw == 0) && (ty_kind(&mut c, aty) != 7) && (resource(&mut c, at) == 0) {
         copy_place(&mut c, at, aty);
     }
@@ -96916,6 +97032,14 @@ fn unified_loop(
     while kind_at(&mut c, open) != 0 {
         ok := kind_at(&mut c, open);
         if (ok == 123) && (dp == 0) && (db == 0) {
+            after_b := if (open < c.brace_match.len()) && (c.brace_match[open] != 0) { c.brace_match[open] } else { 0 };
+            if (after_b > open) && (after_b < c.toks.len()) {
+                ak := kind_at(&mut c, after_b);
+                if (ak == 261) || (ak == 273) || (ak == 274) || ((ak == 1) && is_at(&mut c, after_b, "invariant")) {
+                    open = after_b;
+                    continue;
+                }
+            }
             break;
         }
         if ok == 40 { dp += 1; }
@@ -97009,6 +97133,9 @@ fn unified_loop(
     mut keep_wl := false;
     mut loop_miss_ok := false;
     mut while_pop_place: u64 = 0;
+    mut chain_misses := []ownership::State();
+    mut chain_exit: u64 = 0;
+    mut has_chain := false;
     if has_pat {
         mut s := val(0, 0);
         if iter_owner.len() != 0 {
@@ -97018,7 +97145,7 @@ fn unified_loop(
             c.has_receiver = 2;
             s = call(&mut c, iter_owner, "next");
         } else {
-            s = expr(&mut c, 0);
+            s = expr(&mut c, 3);
             if (c.raw == 0) && (c.last_pop_place != 0) && (s.t == c.last_pop_slot) {
                 wp := &pat_arena.pats[pat_id];
                 if (wp.kind == patterns::PAT_VARIANT) && ((wp.flags & 16) != 0) && same(wp.name, "Some") && (wp.kids.len() == 1) {
@@ -97058,13 +97185,18 @@ fn unified_loop(
         if (c.raw == 0) && (byref == 0) {
             materialise_nondestructive(&mut c, xt, xty);
         }
+        if (iter_owner.len() == 0) && (byref == 0) {
+            subject_evaluated(&mut c, loopmark, xt, xty);
+        }
         nomatch = label(&mut c);
         nomatch_entry = Some(ownership::snapshot(&c.check));
         pat_test(&mut c, pat_arena, pat_id, xt, xty, byref, nomatch);
         patmark = c.locals.len();
         payloads = c.resources.len();
         outer_scope := c.scope_end;
-        if is(&mut c, "{") {
+        if loopend != 0 {
+            c.scope_end = loopend;
+        } else if is(&mut c, "{") {
             c.scope_end = block_end(&mut c, c.pos);
         }
         mut binds := pat_binds_new();
@@ -97085,6 +97217,126 @@ fn unified_loop(
             pat_install_binds(&mut c, &binds, c.pos);
             if iter_has_pat && (binds.slots.len() == 1) {
                 pat_bind_irrefutable(&mut c, iter_pat_arena, iter_pat_id, binds.slots[0], binds.tys[0], 0, 0, "`for` loop");
+            }
+        }
+        if iter_owner.len() == 0 {
+            if is(&mut c, "||") {
+                fail(&mut c, "pattern bindings (`Pat := expr`) chain with `&&`, not `||`");
+            }
+            mut w_guards := []Atom();
+            mut w_lguards := []LinFact();
+            mut w_dguards := []DisjFact();
+            while eat(&mut c, "&&") {
+                if !has_chain {
+                    has_chain = true;
+                    chain_exit = label(&mut c);
+                }
+                ok_lbl := label(&mut c);
+                if is(&mut c, "let") && (next_kind(&mut c) == 1) {
+                    fail(&mut c, "`while let` was removed: write `while Pat := expr`");
+                }
+                if pat_cond_ahead(&mut c) {
+                    mut ca := patterns::arena_new();
+                    cpid := pat_parse(&mut c, &mut ca);
+                    expect(&mut c, ":=");
+                    ctests := c.resources.len();
+                    cs := expr(&mut c, 3);
+                    mut cbyref := 0;
+                    mut crefmode := 0;
+                    if (c.raw == 0) && (ty_kind(&mut c, cs.ty) == 7) {
+                        cbyref = 1;
+                        crefmode = ty_mode(&mut c, cs.ty);
+                    }
+                    cx := deref(&mut c, cs);
+                    cxt := cx.t;
+                    cxty := base_type(&mut c, cx.ty);
+                    pat_check(&mut c, &mut ca, cpid, cxty, cbyref, crefmode);
+                    pat_check_no_dup_bindings(&mut c, &ca, cpid);
+                    mut csa := patterns::shape_arena_new();
+                    mut cma := patterns::marena_new();
+                    croot_shape := pat_build_shape(&mut c, &mut csa, cxty, 0, pat_depth(&ca, cpid) + 1, pat_has_slice_pattern(&ca, cpid));
+                    cempty_prior := [][]u64();
+                    pat_check_obligations(&mut c, &ca, &csa, &mut cma, cpid, cxty, cbyref, false, croot_shape, &cempty_prior);
+                    if (c.raw == 0) && (cbyref == 0) {
+                        materialise_nondestructive(&mut c, cxt, cxty);
+                    }
+                    if cbyref == 0 {
+                        subject_evaluated(&mut c, ctests, cxt, cxty);
+                    }
+                    cfail := label(&mut c);
+                    pat_test(&mut c, &ca, cpid, cxt, cxty, cbyref, cfail);
+                    jump(&mut c, "jmp", ok_lbl);
+                    mark(&mut c, cfail);
+                    ck_hit := ownership::snapshot(&c.check);
+                    if (cbyref == 0) && must_handle(&mut c, cxty) {
+                        cmp_hit := pat_to_mpat(&mut c, &ca, &csa, &mut cma, cpid, croot_shape);
+                        com := pat_oblig_mpat(&mut c, &csa, &mut cma, cxty, croot_shape, false);
+                        cprior_hit := [][]u64[[]u64[cmp_hit]];
+                        if (com == NO_TYPE) || !pat_obligation_reachable(&mut c, &csa, &cma, croot_shape, &cprior_hit, com) {
+                            pat_miss_discharge(&mut c, cxt, cxty);
+                        }
+                    }
+                    after_cm := types::replace(&mut c.pos, ca.pats[cpid].at);
+                    chain_miss(&mut c, loopmark, &mut chain_misses, chain_exit);
+                    c.pos = after_cm;
+                    ownership::restore(&mut c.check, &ck_hit);
+                    mark(&mut c, ok_lbl);
+                    mut cbinds := pat_binds_new();
+                    if cbyref != 0 {
+                        pat_bind_ref(&mut c, &ca, cpid, cxt, 0, cxty, crefmode, cxt, 0, &mut cbinds);
+                        pat_install_binds(&mut c, &cbinds, c.pos);
+                        arm_scrutinee(&mut c, cs.t, cs.ty);
+                    } else {
+                        ckeep := pat_should_keep_copy(&mut c, cxt, cxty);
+                        if ckeep {
+                            if c.raw == 0 { materialise(&mut c, cxt, cxty); }
+                            observe(&mut c, cxt);
+                        } else {
+                            move_out(&mut c, val(cxt, cxty));
+                        }
+                        pat_bind_owned(&mut c, &ca, cpid, cxt, cxty, ckeep, cxt, &mut cbinds);
+                        pat_install_binds(&mut c, &cbinds, c.pos);
+                    }
+                } else {
+                    ctests := c.resources.len();
+                    guard_at := c.pos;
+                    g := expr(&mut c, 3);
+                    guard_end := c.pos;
+                    if c.raw == 0 {
+                        strict_condition(&mut c, g.ty);
+                    }
+                    cleanup(&mut c, ctests);
+                    pop_resources(&mut c, ctests);
+                    expire_locals(&mut c);
+                    mut gs := pv_ir_atoms(&mut c, guard_at, guard_end);
+                    if gs.len() == 0 {
+                        gs = pv_ir_conjuncts(&mut c, guard_at, guard_end);
+                    }
+                    for gi in gs.len() {
+                        w_guards.push(copy_atom_value(&gs[gi]));
+                    }
+                    pv_lin_parse_cmp(&mut c, guard_at, guard_end, false, false, &mut w_lguards);
+                    pv_parse_disj2(&mut c, guard_at, guard_end, false, &mut w_dguards);
+                    pv_ir_statement(&mut c, guard_at, guard_end);
+                    branch_if_nz(&mut c, g.t, true, ok_lbl);
+                    chain_miss(&mut c, loopmark, &mut chain_misses, chain_exit);
+                    mark(&mut c, ok_lbl);
+                }
+                if is(&mut c, "||") {
+                    fail(&mut c, "pattern bindings (`Pat := expr`) chain with `&&`, not `||`");
+                }
+            }
+            if has_chain {
+                while_pop_place = 0;
+                if w_guards.len() != 0 {
+                    pv_ir_pending(&mut c, &w_guards);
+                }
+                if w_lguards.len() != 0 {
+                    c.pv_lin_pending = w_lguards;
+                }
+                if w_dguards.len() != 0 {
+                    c.pv_disj_pending = w_dguards;
+                }
             }
         }
         c.scope_end = outer_scope;
@@ -97170,6 +97422,12 @@ fn unified_loop(
         }
         cleanup(&mut c, loopmark);
         pop_resources(&mut c, loopmark);
+        if has_chain {
+            mark(&mut c, chain_exit);
+            for ci in chain_misses.len() {
+                ownership::merge(&mut c.check, &chain_misses[ci]);
+            }
+        }
         if terminated == 0 {
             ownership::merge(&mut c.check, &body_exit);
         }
@@ -114210,6 +114468,36 @@ fn inferred_binding_after_name(c: &mut C, name: []u8, mutable: u64) {
     v := bind_value(&mut c, v, vty);
     c.pos = after_ub;
     c.cb_lend = old_lend;
+    if (mutable == 0)
+        && (c.raw == 0) && (c.validating == 0) && (c.tolerant == 0) && (c.par_me == 0)
+        && (c.bindings.len() == 0) && (c.file < c.mod_base) && !dr_generated(&c)
+        && (name.len() != 0) && (name[0] != 95) && (name[0] != 46) && (name[0] != 35)
+        && !same(name, "self") {
+        outer_idx := find_local(&mut c, name);
+        if outer_idx != 0 {
+            outer_mut := c.locals[outer_idx - 1].mutable;
+            outer_scope := c.locals[outer_idx - 1].scope;
+            outer_born := c.locals[outer_idx - 1].born;
+            outer_file := c.locals[outer_idx - 1].decl_file;
+            outer_at0 := c.locals[outer_idx - 1].at;
+            if (outer_mut != 0) && (outer_scope != c.scope_end) && (outer_born != 0) {
+                outer_at := if outer_at0 != 0 { outer_at0 } else { decl_token(&mut c, outer_born, name) };
+                mut msg := copy_bytes("binding `");
+                push_bytes(&mut msg, name);
+                push_bytes(&mut msg, "` shadows an enclosing `mut` variable; write `");
+                push_bytes(&mut msg, name);
+                push_bytes(&mut msg, " = ...` to update it instead");
+                mut help := copy_bytes("use `");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, " = ...` to mutate the outer variable, or rename this inner binding");
+                if outer_file == c.file {
+                    warn_at_labeled(&mut c, name_at, "W0009", msg, help, outer_at, "outer `mut` variable declared here");
+                } else {
+                    warn_at(&mut c, name_at, "W0009", msg, help);
+                }
+            }
+        }
+    }
     bind(&mut c, name, v.ty, v.t, mutable);
     // Where the binding is written: a diagnostic about its value names it there.
     last_local := c.locals.len() - 1;
@@ -127049,6 +127337,7 @@ pub fn run_compiler() -> u64 {
         hint_ret: NO_TYPE,
         hint_env_regs: []u64(),
         hint_set: 0,
+        box_closure_hint: NO_TYPE,
         inherent: 0,
         inherent_types: []u64(),
         constants: []Constant(),

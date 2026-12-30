@@ -3788,8 +3788,64 @@ fn main() { f(); }
   assert.equal(rw8Explain.status, 0);
   assert.ok(rw8Explain.stdout.startsWith('W0008: '), `explain W0008:\n${rw8Explain.stdout}`);
 
+  // W0009: short `:=` binding in an inner block/loop/branch shadowing an enclosing `mut` variable
+  // emits W0009 (with secondary label at outer `mut`), fails under `--deny-warnings`, records
+  // `related` in `--diagnostics-json`, stays quiet on same-block rebinding / explicit type / `_` /
+  // inner `mut` / shadowing immutable, and is documented by `explain W0009`.
+  const w9File = join(t44dir, 'w0009_shadow.grl');
+  writeFileSync(w9File, [
+    'fn main() {',
+    '    mut total := 0;',
+    '    total = 1;',
+    '    for x in [1, 2, 3] {',
+    '        total := total + x;',
+    '        println(f"running {total}");',
+    '    }',
+    '    println(f"{total}");',
+    '}',
+    '',
+  ].join('\n'));
+  const rw9 = spawnSync(grail, ['check', '--no-cache', w9File], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rw9.status, 0, 'W0009 shadow check should succeed with warning');
+  const w9Out = rw9.stdout + rw9.stderr;
+  assert.ok(w9Out.includes('warning[W0009]:') && w9Out.includes('total = ...') && w9Out.includes('outer `mut` variable declared here'), `W0009 msg:\n${w9Out}`);
+  const rw9Deny = spawnSync(grail, ['check', '--no-cache', '--deny-warnings', w9File], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rw9Deny.status, 1, 'W0009 must fail under --deny-warnings');
+  const w9JsonFile = join(t44dir, 'w0009.jsonl');
+  const rw9Json = spawnSync(grail, ['check', '--no-cache', '--diagnostics-json', w9JsonFile, w9File], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rw9Json.status, 0, `W0009 diagnostics-json failed:\n${rw9Json.stdout}${rw9Json.stderr}`);
+  const w9Events = readFileSync(w9JsonFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  const w9Ev = w9Events.find(e => e.code === 'W0009');
+  assert.ok(w9Ev && w9Ev.severity === 'warning' && Array.isArray(w9Ev.related) && w9Ev.related.length === 1, `W0009 json event:\n${JSON.stringify(w9Events)}`);
+  const w9Clean = join(t44dir, 'w0009_clean.grl');
+  writeFileSync(w9Clean, [
+    'fn main() {',
+    '    mut x := 1;',
+    '    x = 2;',
+    '    x := x + 1;',
+    '    mut y := 1;',
+    '    y = 2;',
+    '    { y: i64 = 3; println(f"{y}"); }',
+    '    mut _z := 1;',
+    '    _z = 2;',
+    '    { _z := 3; println(f"{_z}"); }',
+    '    mut m := 1;',
+    '    m = 2;',
+    '    { mut m := 3; m += 1; println(f"{m}"); }',
+    '    immut := 1;',
+    '    { immut := 2; println(f"{immut}"); }',
+    '    println(f"{x} {y} {_z} {m} {immut}");',
+    '}',
+    '',
+  ].join('\n'));
+  const rw9Clean = spawnSync(grail, ['check', '--no-cache', '--deny-warnings', w9Clean], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rw9Clean.status, 0, `W0009 clean cases must emit zero warnings:\n${rw9Clean.stdout}${rw9Clean.stderr}`);
+  const rw9Explain = spawnSync(grail, ['explain', 'W0009'], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rw9Explain.status, 0);
+  assert.ok(rw9Explain.stdout.startsWith('W0009: '), `explain W0009:\n${rw9Explain.stdout}`);
+
   rmSync(t44dir, { recursive: true, force: true });
   rmSync(t38dir, { recursive: true, force: true });
-  checks += 53;
+  checks += 60;
 }
 console.log(`cli: ${checks} formatter/tool checks passed`);

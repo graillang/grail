@@ -38059,5 +38059,127 @@
     "reject": true,
     "diagnostic": "E0010",
     "note": "`&mut` is invariant in its referent's lifetimes even when `b: a` holds."
+  },
+  {
+    "name": "c8cb-while-pat-guard-runs",
+    "source": "fn next(i: &mut u64) -> u64? { i.* += 1; if i.* > 6 { None } else { Some(i.*) } }\nfn main() {\n    mut i: u64 = 0;\n    while Some(x) := next(&mut i) && x < 4 { println(f\"{x}\"); }\n    println(f\"after {i}\");\n}\n",
+    "stdout": "1\n2\n3\nafter 4\n",
+    "note": "while Pat := expr && cond evaluates guard with pattern binding and stops cleanly when guard is false."
+  },
+  {
+    "name": "c8cb-while-pat-guard-drop-owned-runs",
+    "source": "struct Tracked { id: u64 }\nimpl Drop for Tracked {\n    fn drop(&mut self) { println(f\"drop {self.id}\"); }\n}\nfn next_t(i: &mut u64) -> Tracked? {\n    i.* += 1;\n    if i.* > 5 { None } else { Some(Tracked { id: i.* }) }\n}\nfn main() {\n    mut i: u64 = 0;\n    while Some(t) := next_t(&mut i) && t.id < 3 {\n        println(f\"body {t.id}\");\n    }\n    println(f\"done {i}\");\n}\n",
+    "stdout": "body 1\ndrop 1\nbody 2\ndrop 2\ndrop 3\ndone 3\n",
+    "note": "Owned pattern binding is dropped exactly once when while Pat := expr && cond fails its guard."
+  },
+  {
+    "name": "c8cb-while-pat-chained-pats-and-guards-drop-runs",
+    "source": "struct S { tag: u64 }\nimpl Drop for S {\n    fn drop(&mut self) { println(f\"drop {self.tag}\"); }\n}\nfn next_s(i: &mut u64, base: u64, max: u64) -> S? {\n    i.* += 1;\n    if i.* > max { None } else { Some(S { tag: base + i.* }) }\n}\nfn main() {\n    mut a: u64 = 0;\n    mut b: u64 = 0;\n    while Some(x) := next_s(&mut a, 10, 5) && Some(y) := next_s(&mut b, 20, 5) && x.tag < 13 && y.tag < 23 {\n        println(f\"pair {x.tag} {y.tag}\");\n    }\n    mut c: u64 = 0;\n    mut d: u64 = 0;\n    while Some(x) := next_s(&mut c, 30, 5) && Some(y) := next_s(&mut d, 40, 1) {\n        println(f\"second {x.tag} {y.tag}\");\n    }\n    println(f\"end {a} {b} {c} {d}\");\n}\n",
+    "stdout": "pair 11 21\ndrop 21\ndrop 11\npair 12 22\ndrop 22\ndrop 12\ndrop 23\ndrop 13\nsecond 31 41\ndrop 41\ndrop 31\ndrop 32\nend 3 3 2 2\n",
+    "note": "Chained && Pat2 := expr2 && cond1 && cond2 in while drops all bound payloads in LIFO order on guard-false or second-pattern miss."
+  },
+  {
+    "name": "c8cb-while-pat-guard-break-continue-nested-byref-runs",
+    "source": "struct Pair { a: u64, b: u64 }\nfn next_pair(i: &mut u64) -> Pair? {\n    i.* += 1;\n    if i.* > 5 { None } else { Some(Pair { a: i.*, b: i.* * 10 }) }\n}\nfn next_str(i: &mut u64) -> string? {\n    i.* += 1;\n    if i.* == 1 { return Some(\"a\".to_string()); }\n    if i.* == 2 { return Some(\"bb\".to_string()); }\n    if i.* == 3 { return Some(\"ccc\".to_string()); }\n    return Some(\"dddd\".to_string());\n}\nfn next_ok(i: &mut u64) -> u64!u64 {\n    i.* += 1;\n    if i.* > 4 { Err(99) } else { Ok(i.*) }\n}\nfn main() {\n    mut i: u64 = 0;\n    while Some(Pair { a, b }) := next_pair(&mut i) && a < 4 && i < 10 {\n        if a == 2 { continue; }\n        println(f\"{a}:{b}\");\n    }\n    mut j: u64 = 0;\n    while Some(s) := next_str(&mut j) && s.len() < 4 {\n        if s.len() == 1 { continue; }\n        println(f\"{s}\");\n        if s.len() == 3 { break; }\n    }\n    o1: string? = Some(\"ok\".to_string());\n    while Some(s) := &o1 && s.len() == 2 { println(f\"ref {s}\"); break; }\n    mut k: u64 = 0;\n    while Ok(v) := next_ok(&mut k) && v < 3 { println(f\"ok {v}\"); }\n}\n",
+    "stdout": "1:10\n3:30\nbb\nccc\nref ok\nok 1\nok 2\n",
+    "note": "while Pat := expr && cond handles nested struct patterns, owned strings, break/continue, borrowed scrutinees, and must-handle Result."
+  },
+  {
+    "name": "c8cb-while-pat-guard-no-panic-bounds-runs",
+    "source": "$no_panic fn next_idx(i: &mut u64) -> u64? {\n    cur := i.*;\n    i.* = cur.wrap_add(1);\n    if cur > 10 { None } else { Some(cur) }\n}\n$no_panic fn sum_bounded(arr: &[u64]) -> u64 {\n    mut i: u64 = 0;\n    mut total: u64 = 0;\n    while Some(idx) := next_idx(&mut i) && idx < arr.len() {\n        total = total.wrap_add(arr[idx]);\n    }\n    return total;\n}\nfn main() {\n    v := []u64[10, 20, 30];\n    println(f\"{sum_bounded(&v)}\");\n}\n",
+    "stdout": "60\n",
+    "note": "$no_panic prover and validator recognize boolean bounds guards in while Pat := expr && cond."
+  },
+  {
+    "name": "c8cb-while-bool-before-pat-reject",
+    "source": "fn next(i: &mut u64) -> u64? { i.* += 1; Some(i.*) }\nfn main() {\n    mut i: u64 = 0;\n    while i < 10 && Some(x) := next(&mut i) { println(f\"{x}\"); }\n}\n",
+    "reject": true,
+    "diagnostic": "write `while Pat := expr && cond`",
+    "note": "Bool guard before Pat := expr in while continues to emit the clear ordering diagnostic."
+  },
+  {
+    "name": "c8cb-while-pat-or-guard-reject",
+    "source": "fn next(i: &mut u64) -> u64? { i.* += 1; Some(i.*) }\nfn main() {\n    mut i: u64 = 0;\n    while Some(x) := next(&mut i) || x < 4 { println(f\"{x}\"); }\n}\n",
+    "reject": true,
+    "diagnostic": "chain with `&&`, not `||`",
+    "note": "while Pat := expr || cond is rejected clearly."
+  },
+  {
+    "name": "c8cb-while-pat-guard-linear-drop-reject",
+    "source": "$linear struct Tok { id: u64 }\nfn consume(t: Tok) { match t { Tok { id } => { _ := id; } } }\nfn next_tok(i: &mut u64) -> Tok? { i.* += 1; if i.* > 3 { None } else { Some(Tok { id: i.* }) } }\nfn main() {\n    mut i: u64 = 0;\n    while Some(t) := next_tok(&mut i) && t.id < 2 { consume(t); }\n}\n",
+    "reject": true,
+    "diagnostic": "E6202",
+    "note": "A $linear binding cannot be silently dropped on the guard-false exit of while Pat := expr && cond."
+  },
+  {
+    "name": "c8cb-while-pat-guard-move-then-use-reject",
+    "source": "fn take(s: string) -> bool { s.len() > 0 }\nfn next_s(i: &mut u64) -> string? { i.* += 1; if i.* > 2 { None } else { Some(\"hi\".to_string()) } }\nfn main() {\n    mut i: u64 = 0;\n    while Some(s) := next_s(&mut i) && take(s) { println(f\"{s}\"); }\n}\n",
+    "reject": true,
+    "diagnostic": "moved",
+    "note": "Using a pattern binding in the while body after the && guard moved it is rejected."
+  },
+  {
+    "name": "c8cb-while-pat-guard-local-opt-moved-reject",
+    "source": "fn main() {\n    mut opt: string? = Some(\"hi\".to_string());\n    while Some(s) := opt && s.len() > 99 { opt = None; }\n    if Some(z) := opt { println(f\"{z}\"); }\n}\n",
+    "reject": true,
+    "diagnostic": "moved",
+    "note": "When a local non-Copy Option is moved by a while pattern match and the guard fails, the local stays moved after the loop."
+  },
+  {
+    "name": "c8cb-debug-generic-fstring-runs",
+    "modules": [
+      "lib/debug.grl"
+    ],
+    "source": "use debug;\n$derive(Debug)\nstruct Pt { x: u64, y: u64 }\nstruct Custom { v: u64 }\nimpl debug::Debug for Custom {\n    fn debug(&self) -> string { f\"Custom({self.v})\" }\n}\nstruct Wrap<T: debug::Debug> { inner: T }\nfn show_ref<T: debug::Debug>(t: &T) { println(f\"{t}\"); }\nfn show_val<T: debug::Debug>(t: T) { println(f\"{t}\"); println(f\"{t}\"); }\nfn show_opt<T: debug::Debug>(o: T?) { println(f\"{o}\"); }\nfn show_vec<T: debug::Debug>(xs: []T) { println(f\"{xs}\"); }\nfn show_slice<T: debug::Debug>(xs: &[T]) { println(f\"{xs}\"); }\nfn show_res<E: debug::Debug, T: debug::Debug>(r: E!T) { println(f\"{r}\"); r.ignore(); }\nfn show_wrap<T: debug::Debug>(w: Wrap<T>) { println(f\"{w}\"); }\nfn main() {\n    show_ref(&1u64);\n    show_ref(&\"x\");\n    s := \"hi\".to_string();\n    show_ref(&s);\n    p := Pt { x: 1, y: 2 };\n    show_ref(&p);\n    c := Custom { v: 7 };\n    show_ref(&c);\n    show_val(Custom { v: 9 });\n    show_opt(Some(42u64));\n    show_opt(Some(Custom { v: 3 }));\n    none_c: Custom? = None;\n    show_opt(none_c);\n    show_vec([]u64[1, 2]);\n    show_vec([]Custom[Custom { v: 1 }, Custom { v: 2 }]);\n    vs := []Pt[Pt { x: 4, y: 5 }];\n    show_slice(&vs);\n    ok_r: u64!Custom = Ok(Custom { v: 8 });\n    show_res(ok_r);\n    show_wrap(Wrap { inner: 5u64 });\n    show_wrap(Wrap { inner: Custom { v: 6 } });\n}\n",
+    "stdout": "1\nx\nhi\nPt { x: 1, y: 2 }\nCustom(7)\nCustom(9)\nCustom(9)\nSome(42)\nSome(Custom(3))\nNone\n[1, 2]\n[Custom(1), Custom(2)]\n[Pt { x: 4, y: 5 }]\nOk(Custom(8))\nWrap { inner: 5 }\nWrap { inner: Custom(6) }\n",
+    "note": "Generic T: debug::Debug formats cleanly in f-strings for T, &T, T?, []T, &[T], E!T, and generic structs across scalar, text, derived, and manual Debug instantiations."
+  },
+  {
+    "name": "c8cb-debug-generic-unbounded-ref-reject",
+    "source": "fn bad<T>(t: &T) { println(f\"{t}\"); }\nfn main() { bad(&1u64); }\n",
+    "reject": true,
+    "diagnostic": "`T` has no text form",
+    "note": "Unbounded generic T without debug::Debug is still rejected in f-strings."
+  },
+  {
+    "name": "c8cb-debug-generic-unbounded-opt-reject",
+    "source": "fn bad<T>(o: T?) { println(f\"{o}\"); }\nfn main() { bad(Some(1u64)); }\n",
+    "reject": true,
+    "diagnostic": "has no text form",
+    "note": "Unbounded generic T? without debug::Debug is still rejected in f-strings."
+  },
+  {
+    "name": "c8cb-box-new-generic-closure-hof-runs",
+    "source": "fn compose<A, B, C>(f: Box<Fn<Owned>(A) -> B>, g: Box<Fn<Owned>(B) -> C>) -> Box<Fn<Owned>(A) -> C> {\n    Box::new([move f, move g] |x: A| -> C g(f(x)))\n}\nfn apply_na<A, B>(f: Box<$no_alloc Fn<Owned>(A) -> B>, x: A) -> B { f(x) }\nfn run_mut<A, B>(mut f: Box<FnMut<Owned>(A) -> B>, a: A, b: A) -> (B, B) { (f(a), f(b)) }\nfn outer<T: Copy>(x: T) -> T {\n    h := compose(Box::new(|a: T| a), Box::new(|b: T| b));\n    h(x)\n}\nfn main() {\n    h1 := compose(Box::new(|x: u64| x + 1), Box::new(|y: u64| y * 2));\n    h2 := compose(Box::new(|x: u64| -> u64 x + 1), Box::new(|y| y * 3));\n    k := 10u64;\n    s := \"abc\".to_string();\n    h3 := compose(Box::new([copy k] |x: u64| x + k), Box::new([move s] |y: u64| y + s.len()));\n    na := apply_na(Box::new(|x: u64| x + 5), 4);\n    mut acc: u64 = 0;\n    pair := run_mut(Box::new([move acc] |x: u64| { acc += x; acc }), 3, 4);\n    println(f\"{h1(3)} {h2(3)} {h3(1)} {na} {pair.0} {pair.1} {outer(42)}\");\n}\n",
+    "stdout": "8 12 14 9 3 7 42\n",
+    "note": "Box::new(|...| ...) infers generic type arguments cleanly for Box<Fn<Owned>(A) -> B>, $no_alloc, FnMut, capturing closures, and generic callers."
+  },
+  {
+    "name": "c8cb-box-new-generic-unboxed-closure-reject",
+    "source": "fn compose<A, B, C>(f: Box<Fn<Owned>(A) -> B>, g: Box<Fn<Owned>(B) -> C>) -> Box<Fn<Owned>(A) -> C> {\n    Box::new([move f, move g] |x: A| -> C g(f(x)))\n}\nfn main() { h := compose(|x: u64| x + 1, Box::new(|y: u64| y * 2)); println(f\"{h(3)}\"); }\n",
+    "reject": true,
+    "diagnostic": "a closure cannot be implicitly boxed: write `Box::new(...)`",
+    "note": "Unboxed closures passed to generic Box<Fn<Owned>(A) -> B> parameters are still rejected."
+  },
+  {
+    "name": "c8cb-box-new-generic-non-owned-capture-reject",
+    "source": "fn compose<A, B, C>(f: Box<Fn<Owned>(A) -> B>, g: Box<Fn<Owned>(B) -> C>) -> Box<Fn<Owned>(A) -> C> {\n    Box::new([move f, move g] |x: A| -> C g(f(x)))\n}\nfn main() {\n    k := 5u64;\n    h := compose(Box::new([&k] |x: u64| x + k), Box::new(|y: u64| y * 2));\n    println(f\"{h(3)}\");\n}\n",
+    "reject": true,
+    "diagnostic": "Owned",
+    "note": "Borrowed capture in Box::new(...) passed to generic Box<Fn<Owned>(A) -> B> is still rejected."
+  },
+  {
+    "name": "c8cb-box-new-generic-no-alloc-violation-reject",
+    "source": "fn apply_na<A, B>(f: Box<$no_alloc Fn<Owned>(A) -> B>, x: A) -> B { f(x) }\nfn main() {\n    r := apply_na(Box::new(|x: u64| { v := []u64[x]; v[0] }), 3);\n    println(f\"{r}\");\n}\n",
+    "reject": true,
+    "diagnostic": "no_alloc",
+    "note": "Allocating closure in Box::new(...) passed to generic Box<$no_alloc Fn<Owned>(A) -> B> is still rejected."
+  },
+  {
+    "name": "c8cb-box-new-generic-fnmut-as-fn-reject",
+    "source": "fn id_fn<A, B>(f: Box<Fn<Owned>(A) -> B>) -> Box<Fn<Owned>(A) -> B> { f }\nfn main() {\n    mut acc: u64 = 0;\n    f := id_fn(Box::new([move acc] |x: u64| { acc += x; acc }));\n    println(f\"{f(1)}\");\n}\n",
+    "reject": true,
+    "diagnostic": "FnMut",
+    "note": "FnMut closure inside Box::new(...) passed to generic Box<Fn<Owned>(A) -> B> reports the callable mismatch rather than implicit-boxing."
   }
 ]
