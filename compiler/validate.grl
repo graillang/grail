@@ -3749,7 +3749,7 @@ fn writes_with(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8], lo: 
 // a linear `e`; n's length is N for `T[v; N]`, and v's length for `v.copy()`.
 fn vd_span_mentions(t: &[lexer::Token], src: &[u8], lo: u64, hi: u64, name: &[u8]) -> bool {
     for i in lo..hi {
-        if is_word(&t, &src, i, name) { return true; }
+        if names(&t, &src, i, name) { return true; }
     }
     return false;
 }
@@ -8663,11 +8663,63 @@ pub fn terms_ok(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, x: &[u8
     if real && ((k != 0) || (xo != 0) || (yo != 0)) && ((rel <= 2) || (rel == 6)) {
         return false;
     }
+    if (xn.len() > 5) && (xn[0] == 35) && same(xn[..5], "#len:") {
+        base_x := xn[5..].to_vec();
+        rty_x := vd_strip_ref_prefix(vd_resolve_path_type(&t, &src, &braces, at, base_x));
+        if (rty_x.len() != 0) && (vd_struct_field_type(&t, &src, &braces, rty_x, "len").len() != 0) {
+            mut fpath := base_x;
+            fpath.append(".len");
+            xn = fpath;
+        }
+    }
+    if (yn.len() > 5) && (yn[0] == 35) && same(yn[..5], "#len:") {
+        base_y := yn[5..].to_vec();
+        rty_y := vd_strip_ref_prefix(vd_resolve_path_type(&t, &src, &braces, at, base_y));
+        if (rty_y.len() != 0) && (vd_struct_field_type(&t, &src, &braces, rty_y, "len").len() != 0) {
+            mut fpath := base_y;
+            fpath.append(".len");
+            yn = fpath;
+        }
+    }
+    // When `at` is the RHS of a pure-path field assignment `r.f = rhs` / `r.f op= rhs`,
+    // evaluate pre-assignment facts at the start of `r.f` so `r.f =` itself does not kill
+    // facts about `r.f` before the RHS refinement check runs.
+    mut fact_at := at;
+    if (at >= 3) && (at < t.len()) {
+        pk_at := kind(&t, at - 1);
+        is_assign_rhs := (pk_at == 61) || (pk_at == 262) || (pk_at == 263) || (pk_at == 265) || (pk_at == 266) || (pk_at == 277) || (pk_at == 280);
+        if is_assign_rhs && (kind(&t, at - 2) == 1) {
+            mut lhs_lo := at - 2;
+            while (lhs_lo >= 2) && (kind(&t, lhs_lo) == 1) && (kind(&t, lhs_lo - 1) == 46) && (kind(&t, lhs_lo - 2) == 1) {
+                lhs_lo -= 2;
+            }
+            if (lhs_lo < at - 2) && ((lhs_lo == 0) || (kind(&t, lhs_lo - 1) == 59) || (kind(&t, lhs_lo - 1) == 123) || (kind(&t, lhs_lo - 1) == 125)) {
+                fact_at = lhs_lo;
+            }
+        }
+    }
     empty := []Fact();
     mut want := [][]u8();
     want.push(xn.clone());
     want.push(yn.clone());
-    mut facts := facts_at(&t, &src, &braces, at, &empty, &want, contracts);
+    mut facts := facts_at(&t, &src, &braces, fact_at, &empty, &want, contracts);
+    // Tighten `x <= c` + `x != c` -> `x <= c - 1` (and `c <= x` + `x != c` -> `c + 1 <= x`) over integers.
+    if !real {
+        nf_neq := facts.len();
+        for fi in nf_neq {
+            if (facts[fi].x.len() > 1) && (facts[fi].x[0] == 94) {
+                u := facts[fi].x[1..].to_vec();
+                vy := facts[fi].y.clone();
+                vc := facts[fi].c;
+                if bound(&facts, u, vy) == vc {
+                    facts.push(Fact { x: u.clone(), y: vy.clone(), c: add(vc, -1), from: facts[fi].from, whole_lo: 0, whole_hi: 0 });
+                }
+                if bound(&facts, vy, u) == 0 - vc {
+                    facts.push(Fact { x: vy, y: u, c: add(0 - vc, -1), from: facts[fi].from, whole_lo: 0, whole_hi: 0 });
+                }
+            }
+        }
+    }
     mut sname := []u8();
     if same(xn, "__rhs_val") || same(xn, "__lit_val") {
         sname = xn.clone();
@@ -8676,8 +8728,89 @@ pub fn terms_ok(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, x: &[u8
     }
     if (sname.len() != 0) && !real && (at > 0) && (at < t.len()) {
         prev_k := kind(&t, at - 1);
+        is_compound_site := same(sname, "__rhs_val")
+            && ((prev_k == 262) || (prev_k == 263) || (prev_k == 265) || (prev_k == 266) || (prev_k == 277) || (prev_k == 280));
         valid_site := (same(sname, "__rhs_val") && (prev_k == 61))
             || (same(sname, "__lit_val") && (prev_k == 58));
+        if is_compound_site && (at >= 2) {
+            mut tlo := at - 2;
+            while (tlo >= 2) && (kind(&t, tlo) == 1) && (kind(&t, tlo - 1) == 46) && (kind(&t, tlo - 2) == 1) {
+                tlo -= 2;
+            }
+            mut lhs_n := []u8();
+            mut lhs_o: i64 = 0;
+            mut lhs_s := []Fact();
+            if form(&t, &src, &braces, tlo, at - 1, &mut lhs_n, &mut lhs_o, &mut lhs_s, at)
+                && (lhs_n.len() != 0) && (lhs_o == 0) && !is_signed_name(&t, &src, &braces, at, lhs_n) {
+                if contracts {
+                    field_facts(&t, &src, &braces, fact_at, lhs_n, &mut facts);
+                }
+                nf_c := facts.len();
+                for fi in nf_c {
+                    if (facts[fi].x.len() > 1) && (facts[fi].x[0] == 94) {
+                        u := facts[fi].x[1..].to_vec();
+                        vy := facts[fi].y.clone();
+                        vc := facts[fi].c;
+                        if bound(&facts, u, vy) == vc {
+                            facts.push(Fact { x: u.clone(), y: vy.clone(), c: add(vc, -1), from: facts[fi].from, whole_lo: 0, whole_hi: 0 });
+                        }
+                        if bound(&facts, vy, u) == 0 - vc {
+                            facts.push(Fact { x: vy, y: u, c: add(0 - vc, -1), from: facts[fi].from, whole_lo: 0, whole_hi: 0 });
+                        }
+                    }
+                }
+                facts.push(Fact { x: []u8(), y: lhs_n.clone(), c: 0, from: at, whole_lo: 0, whole_hi: 0 });
+                facts.push(Fact { x: []u8(), y: sname.clone(), c: 0, from: at, whole_lo: 0, whole_hi: 0 });
+                mut rhi := at;
+                mut rdep: i64 = 0;
+                while rhi < t.len() {
+                    rk := kind(&t, rhi);
+                    if (rdep == 0) && ((rk == 59) || (rk == 44) || (rk == 125) || (rk == 41)) { break; }
+                    if (rk == 40) || (rk == 91) || (rk == 123) { rdep += 1; }
+                    else if (rk == 41) || (rk == 93) || (rk == 125) { rdep -= 1; }
+                    rhi += 1;
+                }
+                mut rlo := at;
+                strip(&t, &braces, &mut rlo, &mut rhi);
+                if rlo < rhi {
+                    mut rn := []u8();
+                    mut ro: i64 = 0;
+                    mut rs := []Fact();
+                    has_r := form(&t, &src, &braces, rlo, rhi, &mut rn, &mut ro, &mut rs, at);
+                    if prev_k == 263 {
+                        if has_r && (rn.len() == 0) && (ro >= 0) && ((ro == 0) || (bound(&facts, "", lhs_n) <= 0 - ro)) {
+                            facts.push(Fact { x: sname.clone(), y: lhs_n.clone(), c: 0 - ro, from: at, whole_lo: 0, whole_hi: 0 });
+                            facts.push(Fact { x: lhs_n.clone(), y: sname.clone(), c: ro, from: at, whole_lo: 0, whole_hi: 0 });
+                        } else if has_r && (rn.len() != 0) && (ro >= 0) && !is_signed_name(&t, &src, &braces, at, rn)
+                            && (bound(&facts, rn, lhs_n) <= 0 - ro) {
+                            facts.push(Fact { x: sname.clone(), y: lhs_n.clone(), c: 0 - ro, from: at, whole_lo: 0, whole_hi: 0 });
+                        }
+                    } else if prev_k == 262 {
+                        if has_r && (rn.len() == 0) && (ro >= 0) {
+                            ub_l := bound(&facts, lhs_n, "");
+                            if (ub_l >= 0) && (ub_l < LIMIT / 2) && (add(ub_l, ro) < LIMIT) {
+                                facts.push(Fact { x: sname.clone(), y: lhs_n.clone(), c: ro, from: at, whole_lo: 0, whole_hi: 0 });
+                                facts.push(Fact { x: lhs_n.clone(), y: sname.clone(), c: 0 - ro, from: at, whole_lo: 0, whole_hi: 0 });
+                            }
+                        }
+                    } else if prev_k == 277 {
+                        facts.push(Fact { x: sname.clone(), y: lhs_n.clone(), c: 0, from: at, whole_lo: 0, whole_hi: 0 });
+                        if has_r && (ro >= 0) && !is_signed_name(&t, &src, &braces, at, rn) {
+                            facts.push(Fact { x: sname.clone(), y: rn, c: ro, from: at, whole_lo: 0, whole_hi: 0 });
+                        }
+                    } else if prev_k == 266 {
+                        if has_r && (ro >= 0) && !is_signed_name(&t, &src, &braces, at, rn) {
+                            pos_div := ((rn.len() == 0) && (ro > 0)) || (bound(&facts, "", rn) <= add(ro, -1));
+                            if pos_div {
+                                facts.push(Fact { x: sname.clone(), y: rn, c: add(ro, -1), from: at, whole_lo: 0, whole_hi: 0 });
+                            }
+                        }
+                    } else if (prev_k == 265) || (prev_k == 280) {
+                        facts.push(Fact { x: sname.clone(), y: lhs_n.clone(), c: 0, from: at, whole_lo: 0, whole_hi: 0 });
+                    }
+                }
+            }
+        }
         if valid_site {
             mut rhi := at;
             mut rdep: i64 = 0;

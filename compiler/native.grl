@@ -18958,20 +18958,18 @@ fn pv_field_facts(c: &mut C, term: &[u8], facts: &mut []Atom) {
             return;
         }
     }
-    mut base_term := term.to_vec();
-    if (base_term.len() > 4) && (base_term[base_term.len() - 4] == 46) && (base_term[base_term.len() - 3] == 108) && (base_term[base_term.len() - 2] == 101) && (base_term[base_term.len() - 1] == 110) {
-        base_term = base_term[..(base_term.len() - 4)].to_vec();
-    }
-    segs := pv_split_segs(base_term);
-    if segs.len() < 2 {
-        return;
-    }
+    mut segs := pv_split_segs(term);
     mut rd: u64 = 0;
     mut rfi: u64 = 0;
     mut rfty: u64 = 0;
     mut rstab := false;
     mut rtrk := false;
-    if !pv_resolve_path(&mut c, &segs, &mut rd, &mut rfi, &mut rfty, &mut rstab, &mut rtrk) {
+    mut resolved := (segs.len() >= 2) && pv_resolve_path(&mut c, &segs, &mut rd, &mut rfi, &mut rfty, &mut rstab, &mut rtrk);
+    if !resolved && (term.len() > 4) && (term[term.len() - 4] == 46) && (term[term.len() - 3] == 108) && (term[term.len() - 2] == 101) && (term[term.len() - 1] == 110) {
+        segs = pv_split_segs(term[..(term.len() - 4)]);
+        resolved = (segs.len() >= 2) && pv_resolve_path(&mut c, &segs, &mut rd, &mut rfi, &mut rfty, &mut rstab, &mut rtrk);
+    }
+    if !resolved {
         return;
     }
     mut has_pred := false;
@@ -22328,7 +22326,10 @@ fn pv_lin_entails_slow(c: &mut C, facts: &[Atom], lins: &[LinFact], aux_lins: &[
         for vi in vn1 {
             mut base_v := vnames[vi].clone();
             if (base_v.len() > 4) && (base_v[base_v.len() - 4] == 46) && (base_v[base_v.len() - 3] == 108) && (base_v[base_v.len() - 2] == 101) && (base_v[base_v.len() - 1] == 110) {
-                base_v = base_v[..(base_v.len() - 4)].to_vec();
+                stripped := base_v[..(base_v.len() - 4)].to_vec();
+                if contains_text(stripped, ".") {
+                    base_v = stripped;
+                }
             }
             mut dot := 0;
             for k in base_v.len() {
@@ -25576,8 +25577,46 @@ fn pv_proved(c: &mut C, pred: Pred, names: &[[]u8], terms: &[[]u8], pos: u64, re
     }
     mut facts := []Atom();
     pv_ir_read(&mut c, &mut facts);
+    mut fseen := [][]u8();
     for i in terms.len() {
-        pv_field_facts(&mut c, terms[i], &mut facts);
+        if contains_text(terms[i], ".") {
+            fseen.push(terms[i].clone());
+            pv_field_facts(&mut c, terms[i], &mut facts);
+        }
+    }
+    n_facts0 := facts.len();
+    for fi in n_facts0 {
+        for side in 2 {
+            ft := if side == 0 { facts[fi].a.clone() } else { facts[fi].b.clone() };
+            if (ft.len() == 0) || !contains_text(ft, ".") {
+                continue;
+            }
+            mut dup := false;
+            for si in fseen.len() {
+                if same(fseen[si], ft) { dup = true; break; }
+            }
+            if !dup {
+                fseen.push(ft.clone());
+                pv_field_facts(&mut c, ft, &mut facts);
+            }
+        }
+    }
+    // Tighten `a != b + k` against newly harvested field bounds (`a <= b + k` -> `a < b + k`).
+    n_ne := facts.len();
+    for fi in n_ne {
+        if facts[fi].rel == 6 {
+            na := facts[fi].a.clone();
+            nb := facts[fi].b.clone();
+            nk := facts[fi].k;
+            if pv_unsigned_term(&mut c, na) && ((nb.len() == 0) || pv_digits(nb) || pv_unsigned_term(&mut c, nb)) {
+                if pv_holds_c(&mut c, &facts, 1, na, nb, nk) {
+                    pv_add(&mut facts, 0, na, nb, nk);
+                }
+                if pv_holds_c(&mut c, &facts, 1, nb, na, 0 - nk) {
+                    pv_add(&mut facts, 0, nb, na, 0 - nk);
+                }
+            }
+        }
     }
     for j in atoms.len() {
         rel := atoms[j].rel;
@@ -69257,6 +69296,20 @@ fn array_index_proved(c: &mut C, lo: u64, hi: u64, n: u64, base: &[u8]) -> bool 
     }
     mut facts := []Atom();
     pv_ir_read(&mut c, &mut facts);
+    n_af0 := facts.len();
+    mut afseen := [][]u8();
+    for fi in n_af0 {
+        for side in 2 {
+            ft := if side == 0 { facts[fi].a.clone() } else { facts[fi].b.clone() };
+            if (ft.len() == 0) || !contains_text(ft, ".") { continue; }
+            mut dup := false;
+            for si in afseen.len() { if same(afseen[si], ft) { dup = true; break; } }
+            if !dup {
+                afseen.push(ft.clone());
+                pv_field_facts(&mut c, ft, &mut facts);
+            }
+        }
+    }
     // `p[i * 3 + k]` with `i < 5` and `k < 3`: its largest value against the constant length.
     top := pv_index_max(&mut c, &facts, lo, hi);
     if (top >= 0) && (top.u64() < n) {
@@ -112626,6 +112679,55 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
                 pv_ir_value(&mut c, stmp, vstart, vend);
                 used_synth = true;
                 if (c.pv_facts.len() > pv_fmark) || (c.pv_lin.len() > pv_lmark) || (c.pv_fbounds.len() > pv_fbmark) {
+                    rterm = stmp;
+                }
+            }
+        } else if pv_ir_live(&c) && (op_tok >= 1) {
+            mut tlo_c := op_tok - 1;
+            while (tlo_c >= 2) && (kind_at(&mut c, tlo_c) == 1) && (kind_at(&mut c, tlo_c - 1) == 46) && (kind_at(&mut c, tlo_c - 2) == 1) {
+                tlo_c -= 2;
+            }
+            lhs_t := pv_span_term(&mut c, tlo_c, op_tok);
+            cop := compound_operator(operator);
+            if (lhs_t.len() != 0) && pv_unsigned_term(&mut c, lhs_t) {
+                stmp := copy_bytes("__rhs_val");
+                c.pv_synth_name = stmp.clone();
+                c.pv_synth_ty = fieldty;
+                used_synth = true;
+                mut roff: i64 = 0;
+                rbase := pv_span_term_off(&mut c, vstart, vend, &mut roff);
+                has_rk := ((rbase.len() == 0) || pv_digits(rbase)) && (roff >= 0);
+                rk := if rbase.len() == 0 { roff } else if pv_digits(rbase) { pv_number(rbase) + roff } else { 0 };
+                if cop == 45 {
+                    if has_rk && (rk >= 0) {
+                        pv_add(&mut c.pv_facts, 2, stmp, lhs_t, 0 - rk);
+                    } else if (rbase.len() != 0) && (roff >= 0) && pv_unsigned_term(&mut c, rbase) {
+                        pv_add(&mut c.pv_facts, 1, stmp, lhs_t, 0 - roff);
+                    }
+                } else if cop == 43 {
+                    if has_rk && (rk >= 0) {
+                        pv_add(&mut c.pv_facts, 2, stmp, lhs_t, rk);
+                    }
+                } else if cop == 38 {
+                    pv_add(&mut c.pv_facts, 1, stmp, lhs_t, 0);
+                    rt_a := pv_span_term(&mut c, vstart, vend);
+                    if (rt_a.len() != 0) && (pv_digits(rt_a) || pv_unsigned_term(&mut c, rt_a)) {
+                        pv_add(&mut c.pv_facts, 1, stmp, rt_a, 0);
+                    }
+                } else if cop == 37 {
+                    dt_a := pv_span_term(&mut c, vstart, vend);
+                    if (dt_a.len() != 0) && (pv_digits(dt_a) || pv_unsigned_term(&mut c, dt_a)) {
+                        mut cur_f := []Atom();
+                        pv_ir_read(&mut c, &mut cur_f);
+                        dpos := if pv_digits(dt_a) { pv_number(dt_a) > 0 } else { pv_holds_c(&mut c, &cur_f, 0, "0", dt_a, 0) || pv_holds_c(&mut c, &cur_f, 6, dt_a, "0", 0) };
+                        if dpos {
+                            pv_add(&mut c.pv_facts, 0, stmp, dt_a, 0);
+                        }
+                    }
+                } else if (cop == 47) || (cop == 272) {
+                    pv_add(&mut c.pv_facts, 1, stmp, lhs_t, 0);
+                }
+                if c.pv_facts.len() > pv_fmark {
                     rterm = stmp;
                 }
             }
