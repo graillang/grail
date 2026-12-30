@@ -902,18 +902,17 @@ impl Receipt {
   IPv4-only transport kept for static-link builds (its `TcpStream`/`TcpListener` follow the same
   linear ownership rules).
 
-- A fallible close consumes the handle even on failure. To keep the **first** error, put
-  `errdefer` and the protected work in a block; return the final close **outside** it.
-  A failed close must not re-enter the guard. `fs::File.close()` passes its owned path to
+- A fallible close consumes the handle even on failure. When an `errdefer` guards a single live
+  `$linear` local, definitively consuming that local before an exit (such as `file.close()`)
+  statically auto-disarms that `errdefer` for that exit, so it runs on earlier `?` failures and
+  never re-enters if the final close itself fails. `fs::File.close()` passes its owned path to
   the error. `fs::read` reports a failed close after success, not instead of a read failure.
 
 ```grl
 use fs;
 fn save(mut file: fs::File, data: &[u8]) -> fs::Error!() {
-    {
-        errdefer file.close().ignore();
-        file.write(data)?;
-    }
+    errdefer file.close().ignore();
+    file.write(data)?;
     file.close()
 }
 ```

@@ -256,7 +256,8 @@ $copy struct Defer {
     local_mark: u64,
     unsafe_depth: u64,
     is_err: u64,
-    replays: u64
+    replays: u64,
+    guard_place: u64
 }
 fn copy_preds(p: &[Pred]) -> []Pred {
     mut out := []Pred();
@@ -105448,16 +105449,27 @@ fn defer_statement(c: &mut C) {
     }
     // The body runs at the scope's exit, so what it names stays in use until then: a borrow it
     // reads is not ended by last-use analysis at the textual position of the defer.
+    // For an `errdefer` guarding a single live `$linear` local (e.g. `errdefer file.close().ignore();`),
+    // record its place so consuming that local on the exit path (`file.close()`) auto-disarms the guard.
     end := c.scope_end;
+    mut gplace: u64 = 0;
+    mut gcount: u64 = 0;
     for i in c.locals.len() {
-        last := c.locals[i].last;
-        if last < end {
-            name := c.locals[i].name.clone();
-            if defer_names(&mut c, name, lo, hi) {
+        name := c.locals[i].name.clone();
+        if defer_names(&mut c, name, lo, hi) {
+            if c.locals[i].last < end {
                 c.locals[i].last = end;
+            }
+            if (is_err != 0) && (c.raw == 0) && must_handle(&mut c, c.locals[i].ty) {
+                lp := place_of(&mut c, c.locals[i].id);
+                if (lp != 0) && (ownership::status(&c.check, lp) == 1) {
+                    gplace = lp;
+                    gcount += 1;
+                }
             }
         }
     }
+    guard_place := if gcount == 1 { gplace } else { 0 };
     c
         .defers
         .push(
@@ -105470,6 +105482,7 @@ fn defer_statement(c: &mut C) {
                 unsafe_depth: c.unsafe_depth,
                 is_err: is_err,
                 replays: 0,
+                guard_place: guard_place,
             }
         );
     c.pos = hi;
@@ -105687,6 +105700,14 @@ fn replay_errdefer_tested(c: &mut C, index: u64, slot: u64, ty: u64) {
 fn exit_cleanup(c: &mut C, res_mark: u64, defer_mark: u64, err: u64, slot: u64, ty: u64) {
     mut top := c.resources.len();
     mut i := c.defers.len();
+    mut disarmed_flags := []u64();
+    if (c.raw == 0) && (defer_mark < i) && ((err == 1) || (err == 2)) {
+        for di in defer_mark..i {
+            gp := c.defers[di].guard_place;
+            d := ((c.defers[di].is_err != 0) && (gp != 0) && (ownership::status(&c.check, gp) == 2)).u64();
+            disarmed_flags.push(d);
+        }
+    }
     while defer_mark < i {
         i -= 1;
         dres := c.defers[i].res_mark;
@@ -105696,8 +105717,12 @@ fn exit_cleanup(c: &mut C, res_mark: u64, defer_mark: u64, err: u64, slot: u64, 
                 release(&mut c, top);
             }
         }
+        disarmed := (disarmed_flags.len() != 0) && (disarmed_flags[i - defer_mark] != 0);
         if c.defers[i].is_err == 0 {
             replay_defer(&mut c, i);
+        } else if disarmed {
+            // The single `$linear` value guarded by this `errdefer` was definitively
+            // consumed (`status == 2`) before this exit, so the guard is auto-disarmed.
         } else if err == 1 {
             replay_defer(&mut c, i);
         } else if err == 2 {

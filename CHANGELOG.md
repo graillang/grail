@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Wave 4a `errdefer` auto-disarm on linear consumption (`compiler/native.grl`, `tests/native-cases.json`, `docs/reference.md`):**
+  - When an `errdefer` guards a single live `$linear` local (e.g. `errdefer file.close().ignore();`), definitively consuming that local before an exit (`file.close()`, `status == 2`) now statically auto-disarms the `errdefer` for that exit so flat `errdefer file.close().ignore(); file.write(data)?; file.close()` works without an inner block and never double-closes even if `file.close()` returns an error.
+  - Disarm status is snapshotted before `exit_cleanup` replays any deferred body, preserving rejection of duplicate compensation guards (`linear-ticket-double-compensation`), partial-path moves (`status == 3`), unconsumed linear values (`E6202`), and non-linear moves on ambiguous returns.
+
 - **Wave 3 struct-field refinement propagation & compound-assignment proving (`compiler/native.grl`, `compiler/validate.grl`):**
   - **Real struct fields named `len` (`pv_field_facts`, `pv_lin`, `validate::terms_ok`):** Resolve full dotted field paths before falling back to stripping `.len` for sequence lengths, so refined integer fields named `len` (such as `struct Ring { len: u64 requires len <= 64 }`) retain their field invariants in both the prover and independent validator.
   - **Transitive field-fact harvesting (`pv_proved`, `array_index_proved`):** Harvest field refinement invariants for dotted field paths already present in live facts (e.g., `l == self.len - 1` or `head == self.head`), and tighten `a != b + k` against newly harvested field bounds (`self.len <= 64 && self.len != 64` -> `self.len < 64`).
