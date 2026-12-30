@@ -2807,6 +2807,55 @@ fn main() { f(); }
   assert.equal(rLoc2.status, 0, `p71 local derive verify failed: ${rLoc2.stdout}${rLoc2.stderr}`);
   checks += 5;
 }
+{
+  // Review 01a2c8cb (.iface v32): cross-module lifetime outlives bounds `fn f<a, b: a>`.
+  const c8Dir = join(work, 'c8cb-iface-v32');
+  mkdirSync(join(c8Dir, 'src'), { recursive: true });
+  writeFileSync(join(c8Dir, 'grail.toml'), '[package]\nname = "c8pkg"\nversion = "0.1.0"\n');
+  writeFileSync(join(c8Dir, 'src/outlives.grl'), [
+    'module outlives;',
+    'pub fn pick<a, b: a>(x: &a str, y: &b str) -> &a str { if x.len() > 1 { x } else { y } }',
+    'pub fn store<a, b: a>(dst: &mut &a str, src: &b str) { dst.* = src; }',
+  ].join('\n') + '\n');
+  writeFileSync(join(c8Dir, 'src/main.grl'), [
+    'module main;',
+    'use outlives;',
+    'fn main() {',
+    '    s1 := "a".to_string();',
+    '    s2 := "hello".to_string();',
+    '    r := outlives::pick(&s1, &s2);',
+    '    mut slot: &str = &s1;',
+    '    outlives::store(&mut slot, &s2);',
+    '    println(f"{r} {slot}");',
+    '}',
+  ].join('\n') + '\n');
+  const rOk = spawnSync(grail, ['run'], { cwd: c8Dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rOk.status, 0, `c8cb cross-module outlives run failed: ${rOk.stdout}${rOk.stderr}`);
+  assert.equal(rOk.stdout, 'hello hello\n');
+  writeFileSync(join(c8Dir, 'src/main.grl'), [
+    'module main;',
+    'use outlives;',
+    'fn main() {',
+    '    s1 := "outer".to_string();',
+    '    mut r: &str = &s1;',
+    '    { s2 := "inner".to_string(); r = outlives::pick(&s1, &s2); }',
+    '    println(r);',
+    '}',
+  ].join('\n') + '\n');
+  const rDrop = spawnSync(grail, ['check'], { cwd: c8Dir, encoding: 'utf8', timeout: 30_000 });
+  assert.notEqual(rDrop.status, 0, 'c8cb cross-module drop of shorter b must fail E0008');
+  assert.ok((rDrop.stdout + rDrop.stderr).includes('E0008'), rDrop.stdout + rDrop.stderr);
+  writeFileSync(join(c8Dir, 'src/main.grl'), [
+    'module main;',
+    'use outlives;',
+    'fn outer<a, b>(x: &a str, y: &b str) -> &a str { outlives::pick(x, y) }',
+    'fn main() {}',
+  ].join('\n') + '\n');
+  const rOuter = spawnSync(grail, ['check'], { cwd: c8Dir, encoding: 'utf8', timeout: 30_000 });
+  assert.notEqual(rOuter.status, 0, 'c8cb cross-module caller missing b: a must fail E0010');
+  assert.ok((rOuter.stdout + rOuter.stderr).includes('E0010'), rOuter.stdout + rOuter.stderr);
+  checks += 4;
+}
 // B0.4: `$linear enum` defining-module restriction across construction, by-value match,
 // and `&mut` match in every pattern position; `&` match and plain enums wrapping linear
 // payloads stay legal everywhere; verified across native, LLVM (--release), MIR-LLVM,

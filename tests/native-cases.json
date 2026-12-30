@@ -37864,5 +37864,200 @@
     "source": "fn main() {\n    v := []u64[1];\n    rv := [](&u64)[&1, &2];\n    println(f\"{v.first()} {rv}\");\n    println(f\"{v.first()}\");\n    println(f\"{rv}\");\n}\n",
     "stdout": "Some(1) [1, 2]\nSome(1)\n[1, 2]\n",
     "note": "Formatting and printing `(&T)?` (such as `v.first()`) and `[](&u64)` dereferences reference elements cleanly."
+  },
+  {
+    "name": "c8cb-generic-struct-array-slice-runs",
+    "source": "struct W<a, T> { x: &a [T] }\nfn main() {\n    a: [3]u64 = [4194304, 4, 0];\n    w := W { x: &a };\n    we := W<u64> { x: &a };\n    println(f\"len={w.x.len()}\");\n    println(f\"first={w.x[0]}\");\n    println(f\"exp={we.x.len()},{we.x[1]}\");\n}\n",
+    "stdout": "len=3\nfirst=4194304\nexp=3,4\n",
+    "note": "Generic struct literal `W { x: &a }` (inferred and explicit) coerces `&[N]T` to fat slice `&[T]` after type inference (arb1.grl)."
+  },
+  {
+    "name": "c8cb-generic-struct-mut-array-slice-runs",
+    "source": "struct W<a, T> { x: &a mut [T] }\nfn main() {\n    mut a: [3]u64 = [4194304, 4, 0];\n    {\n        mut w := W { x: &mut a };\n        w.x[0] = 42;\n    }\n    println(f\"wrote {a[0]} {a[1]}\");\n}\n",
+    "stdout": "wrote 42 4\n",
+    "note": "Generic struct literal `W { x: &mut a }` coerces `&mut [N]T` to `&mut [T]` safely without arbitrary write (x1_arbwrite.grl)."
+  },
+  {
+    "name": "c8cb-generic-struct-vec-slice-runs",
+    "source": "struct It<a, T> { xs: &a [T], i: u64 }\nimpl<a, T> It<a, T> {\n    fn size(&self) -> u64 { self.xs.len() }\n}\nstruct MutIt<a, T> { xs: &a mut [T] }\nfn main() {\n    v := []string[\"a\".to_string(), \"b\".to_string()];\n    it := It { xs: &v, i: 0 };\n    println(f\"{it.size()} {it.xs.len()} {it.i} {v.len()}\");\n    mut nums := []u64[10, 20, 30];\n    {\n        mut mi := MutIt { xs: &mut nums };\n        mi.xs[1] = 99;\n    }\n    println(f\"{nums[0]} {nums[1]} {nums[2]}\");\n}\n",
+    "stdout": "2 2 0 2\n10 99 30\n",
+    "note": "Generic struct literal coerces `&[]T -> &[T]` and `&mut []T -> &mut [T]` cleanly (mc1.grl)."
+  },
+  {
+    "name": "c8cb-generic-coercion-matrix-runs",
+    "source": "struct W<a, T> { x: &a [T] }\nstruct WS<a, T> { s: &a str, b: &a [u8], v: T }\nstruct WB<a, T> { r: &a T }\nstruct WBM<a, T> { r: &a mut T }\nstruct Inner<T> { val: T }\nstruct WI<a, T> { r: &a Inner<T> }\nenum E<a, T, U> {\n    Single(&a [T]),\n    Tup(&a [T], U),\n    Rec { xs: &a [T], tag: U },\n    Mut(&a mut [T]),\n    Ref(&a Inner<T>),\n}\nfn sum_slice<a, T>(xs: &a [T]) -> u64 { xs.len() }\nfn read_inner<a, T>(r: &a Inner<T>) -> &a Inner<T> { r }\nfn take_bytes<a, T>(b: &a [u8], s: &a str, _x: T) -> u64 { b.len() + s.len() }\nfn main() {\n    mut a: [3]u64 = [10, 20, 30];\n    u8a: [4]u8 = [65, 66, 67, 68];\n    u8v := []u8[70, 71, 72];\n    st := \"hello\".to_string();\n    wu8a := W { x: &u8a };\n    wu8ae := W<u8> { x: &u8a };\n    wu8v := W { x: &u8v };\n    ws1 := WS { s: &st, b: &u8a, v: 7u64 };\n    ws2 := WS { s: &st, b: &u8v, v: 8u64 };\n    println(f\"bytes:{wu8a.x.len()},{wu8ae.x[0]},{wu8v.x.len()},{ws1.s},{ws1.b.len()},{ws2.b.len()}\");\n\n    mut bx := Box::new(123u64);\n    {\n        r := &bx;\n        r2: &u64 = r;\n        r3: &u64 = r;\n        wb := WB<u64> { r: r };\n        println(f\"boxref:{r2.*},{r3.*},{wb.r.*}\");\n    }\n    {\n        mut wbm := WBM<u64> { r: &mut bx };\n        wbm.r.* = 456;\n    }\n    println(f\"boxmut:{bx.*}\");\n\n    bi := Box::new(Inner { val: 777u64 });\n    wi := WI { r: &bi };\n    ba := Box::new([11u64, 22, 33]);\n    bv := Box::new([]u64[44, 55]);\n    wba := W { x: &ba };\n    wbv := W { x: &bv };\n    println(f\"boxgen:{wi.r.val},{wba.x.len()},{wba.x[2]},{wbv.x.len()},{wbv.x[1]}\");\n\n    {\n        e1: E<u64, u64> = E::Single(&a);\n        e2 := E::Tup(&a, 9u64);\n        e3 := E::Rec { xs: &a, tag: 5u64 };\n        e5: E<u64, u64> = E::Ref(&bi);\n        match e1 { .Single(xs) => println(f\"e1:{xs.len()},{xs[0]}\"), _ => {} }\n        match e2 { .Tup(xs, u) => println(f\"e2:{xs.len()},{xs[0]},{u}\"), _ => {} }\n        match e3 { .Rec { xs, tag } => println(f\"e3:{xs.len()},{xs[1]},{tag}\"), _ => {} }\n        match e5 { .Ref(r) => println(f\"e5:{r.val}\"), _ => {} }\n    }\n    {\n        mut e4: E<u64, u64> = E::Mut(&mut a);\n        match e4 { .Mut(xs) => { xs[2] = 88; }, _ => {} }\n    }\n    println(f\"e4:{a[2]}\");\n    println(f\"fn:{sum_slice(&a)},{sum_slice(&u8a)},{sum_slice(&ba)},{sum_slice(&bv)},{read_inner(&bi).val},{take_bytes(&u8a, &st, 1u64)}\");\n\n    w_base := W { x: &a };\n    v2 := []u64[1, 2, 3, 4];\n    w_upd := W { x: &v2, ..w_base };\n    println(f\"upd:{w_upd.x.len()}\");\n}\n",
+    "stdout": "bytes:4,65,3,hello,4,3\nboxref:123,123,123\nboxmut:456\nboxgen:777,3,33,2,55\ne1:3,10\ne2:3,10,9\ne3:3,20,5\ne5:777\ne4:88\nfn:3,4,3,2,777,9\nupd:4\n",
+    "note": "Full generic coercion audit across structs, enum variants, generic calls, struct updates, byte arrays/vecs, &string -> &str, and &Box<T> -> &T (without mutating local ref slots)."
+  },
+  {
+    "name": "c8cb-generic-slice-shared-to-mut-reject",
+    "source": "struct WM<a, T> { x: &a mut [T] }\nfn main() { a: [3]u64 = [1, 2, 3]; _ := WM { x: &a }; }\n",
+    "reject": true,
+    "diagnostic": "generic slice mode mismatch",
+    "note": "Passing shared `&[N]T` to generic `&a mut [T]` field is still rejected."
+  },
+  {
+    "name": "c8cb-generic-slice-escape-scope-reject",
+    "source": "struct W<a, T> { x: &a [T] }\nfn main() { a0: [1]u64 = [0]; mut w := W { x: &a0 }; { a: [3]u64 = [1, 2, 3]; w = W { x: &a }; } println(f\"{w.x[0]}\"); }\n",
+    "reject": true,
+    "diagnostic": "E0008",
+    "note": "Coerced generic struct literal carries the loan on `a` and rejects scope escape."
+  },
+  {
+    "name": "c8cb-generic-slice-mut-while-borrowed-reject",
+    "source": "struct W<a, T> { x: &a [T] }\nfn main() { mut v := []u64[1, 2]; w := W { x: &v }; v.push(3); println(f\"{w.x.len()}\"); }\n",
+    "reject": true,
+    "diagnostic": "E0008",
+    "note": "Mutating a vector while coerced generic struct `W { x: &v }` is live is rejected."
+  },
+  {
+    "name": "c8cb-generic-box-ref-shared-to-mut-reject",
+    "source": "struct WBM<a, T> { r: &a mut T }\nfn main() { b := Box::new(1u64); _ := WBM<u64> { r: &b }; }\n",
+    "reject": true,
+    "diagnostic": "generic reference mode mismatch",
+    "note": "Shared `&Box<T>` cannot coerce to `&mut T` in generic struct literal."
+  },
+  {
+    "name": "c8cb-stored-borrow-getter-runs",
+    "source": "struct P<a> { s: &a str }\nimpl<a> P<a> {\n    fn get(&self) -> &a str { self.s }\n    fn get_mut_self(&mut self) -> &a str { self.s }\n}\nstruct R<a> { r: &a u64, xs: &a [u64] }\nimpl<a> R<a> {\n    fn get_r(&self) -> &a u64 { self.r }\n    fn get_xs(&self) -> &a [u64] { self.xs }\n}\nstruct M<a> { x: &a mut u64 }\nimpl<a> M<a> {\n    fn into(self) -> &a mut u64 { self.x }\n}\nfn main() {\n    s := \"alive\".to_string();\n    r1 := {\n        p := P { s: &s };\n        p.get()\n    };\n    mut p2 := P { s: &s };\n    n: u64 = 42;\n    arr: [3]u64 = [1, 2, 3];\n    rr := {\n        r := R { r: &n, xs: &arr };\n        (r.get_r(), r.get_xs())\n    };\n    mut v: u64 = 10;\n    {\n        m := M { x: &mut v };\n        rm := m.into();\n        rm.* = 30;\n    }\n    println(f\"{r1} {p2.get_mut_self()} {rr.0.*} {rr.1.len()} {v}\");\n}\n",
+    "stdout": "alive alive 42 3 30\n",
+    "note": "Shared stored-borrow getters copy the borrow with lifetime `a` (lg1.grl) and outlive the container while source stays live; by-value `into(self)` moves `&a mut u64` cleanly."
+  },
+  {
+    "name": "c8cb-stored-borrow-elided-getter-runs",
+    "source": "struct P<a> { s: &a str }\nimpl<a> P<a> { fn get(&self) -> &str { self.s } }\nstruct MS<a> { s: &a mut [u64] }\nimpl<a> MS<a> {\n    fn reborrow(&mut self) -> &mut [u64] { &mut self.s[..] }\n    fn read(&self) -> &[u64] { &self.s[..] }\n}\nfn main() {\n    p := P { s: \"x\" };\n    mut a: [2]u64 = [5, 6];\n    mut ms := MS { s: &mut a };\n    v0 := ms.read()[0];\n    rms := ms.reborrow();\n    rms[1] = 60;\n    println(f\"{p.get()} {v0} {a[1]}\");\n}\n",
+    "stdout": "x 5 60\n",
+    "note": "Returning `self.s: &a str` as elided `&str` (`&'self str`) succeeds via projected origin outer lifetime (gv2.grl), and `&mut self` reborrows `&a mut [u64]` to `&mut [u64]`."
+  },
+  {
+    "name": "c8cb-stored-borrow-match-enum-struct-opt-runs",
+    "source": "enum Token<a> { Word(&a str), Num(u64) }\nstruct P<a> { s: &a str }\nenum Two<a, b> { A(&a str), B(&b str) }\nfn show<a>(t: &Token<a>) { match t { .Word(w) => println(w), .Num(n) => println(f\"{n}\") } }\nfn word_a<a>(t: &Token<a>) -> &a str { match t { .Word(w) => w, .Num(_) => \"\" } }\nfn word_elided<a>(t: &Token<a>) -> &str { match t { .Word(w) => w, .Num(_) => \"\" } }\nfn struct_a<a>(p: &P<a>) -> &a str { match p { P { s } => s } }\nfn opt_a<a>(o: &((&a str)?)) -> &a str { match o { Some(s) => s, None => \"\" } }\nfn two_a<a, b>(t: &Two<a, b>) -> &a str { match t { .A(w) => w, .B(_) => \"\" } }\nfn main() {\n    show(&Token::Word(\"hi\"));\n    s := \"ok\".to_string();\n    w := {\n        tok := Token::Word(&s);\n        word_a(&tok)\n    };\n    tok2 := Token::Word(&s);\n    p := P { s: &s };\n    opt: (&str)? = Some(&s);\n    two := Two::A(&s);\n    println(f\"{w} {word_elided(&tok2)} {struct_a(&p)} {opt_a(&opt)} {two_a(&two)}\");\n}\n",
+    "stdout": "hi\nok ok ok ok ok\n",
+    "note": "Matching `&Token<a>`, `&P<a>`, `&((&a str)?)`, and `&Two<a, b>` preserves the copied borrow's origin lifetime `a` and outer lifetime (mr1.grl)."
+  },
+  {
+    "name": "c8cb-stored-borrow-owner-dropped-reject",
+    "source": "struct P<a> { s: &a str }\nimpl<a> P<a> { fn get(&self) -> &a str { self.s } }\nfn main() { mut r: &str = \"\"; { s := \"dead\".to_string(); p := P { s: &s }; r = p.get(); } println(r); }\n",
+    "reject": true,
+    "diagnostic": "E0008",
+    "note": "Dropping the owner of `s` while `p.get()` (`&a str`) is still live is rejected."
+  },
+  {
+    "name": "c8cb-stored-borrow-mut-through-shared-self-reject",
+    "source": "struct M<a> { x: &a mut u64 }\nimpl<a> M<a> { fn get(&self) -> &a mut u64 { self.x } }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "E0010",
+    "note": "Cannot yield `&a mut u64` from `&self`."
+  },
+  {
+    "name": "c8cb-stored-borrow-mut-through-mut-self-reject",
+    "source": "struct M<a> { x: &a mut u64 }\nimpl<a> M<a> { fn get(&mut self) -> &a mut u64 { self.x } }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "E0010",
+    "note": "Cannot yield `&a mut u64` out of `&mut self` (would allow aliasing `&mut`s)."
+  },
+  {
+    "name": "c8cb-stored-borrow-mut-slice-reborrow-to-a-reject",
+    "source": "struct MS<a> { s: &a mut [u64] }\nimpl<a> MS<a> { fn sneaky(&mut self) -> &a mut [u64] { &mut self.s[..] } }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "E0010",
+    "note": "Reborrowing `&a mut [u64]` through `&mut self` cannot escape `'self` to `a`."
+  },
+  {
+    "name": "c8cb-stored-borrow-elided-local-reject",
+    "source": "struct P<a> { s: &a str }\nimpl<a> P<a> { fn bad(&self) -> &str { loc := \"x\".to_string(); &loc } }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "E0010",
+    "note": "Returning a local borrow from an elided `&self -> &str` method is still rejected."
+  },
+  {
+    "name": "c8cb-stored-borrow-elided-unrelated-param-reject",
+    "source": "struct P<a> { s: &a str }\nimpl<a> P<a> { fn bad<b>(&self, other: &b str) -> &str { other } }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "E0010",
+    "note": "Returning an unrelated `&b str` parameter as elided `&str` (`&'self str`) is still rejected."
+  },
+  {
+    "name": "c8cb-stored-borrow-elided-25860-method-reject",
+    "source": "struct P<a> { s: &a str }\nimpl<a> P<a> { fn sneaky(&self, other: &a str) -> &str { other } }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "E0010",
+    "note": "Rust #25860 soundness: `self: &'self P<a>` does not globally imply `a: 'self` for an unrelated `other: &a str` parameter."
+  },
+  {
+    "name": "c8cb-stored-borrow-match-escape-owner-reject",
+    "source": "enum Token<a> { Word(&a str), Num(u64) }\nfn word<a>(t: &Token<a>) -> &a str { match t { .Word(w) => w, .Num(_) => \"\" } }\nfn main() { mut r: &str = \"\"; { s := \"gone\".to_string(); tok := Token::Word(&s); r = word(&tok); } println(r); }\n",
+    "reject": true,
+    "diagnostic": "E0008",
+    "note": "Reference matched out of `&Token<a>` still carries the loan on the owner and rejects escape."
+  },
+  {
+    "name": "c8cb-stored-borrow-match-mut-slice-from-shared-reject",
+    "source": "enum E<a> { M(&a mut [u64]) }\nfn sneaky<a>(e: &E<a>) -> &a mut [u64] { match e { .M(s) => s } }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "E0004",
+    "note": "Matching `&E<a>` never copies a mutable slice `&a mut [u64]` out of a shared reference."
+  },
+  {
+    "name": "c8cb-outlives-bounds-runs",
+    "source": "fn f<a, b: a>(x: &a str, y: &b str) -> &a str { if x.len() > 1 { x } else { y } }\nfn fwd<b: a, a>(_x: &a str, y: &b str) -> &a str { y }\nfn trans<a, b: a, c: b>(x: &a str, z: &c str) -> &a str { if x.len() > 5 { x } else { z } }\nfn multi<a, b, c: a + b>(x: &a str, y: &b str, z: &c str) -> (&a str, &b str) {\n    (if x.len() > 5 { x } else { z }, if y.len() > 5 { y } else { z })\n}\nfn gen_pick<a, b: a, T>(x: &a [T], y: &b [T]) -> &a [T] { if x.len() > y.len() { x } else { y } }\nfn store<a, b: a>(dst: &mut &a str, src: &b str) { dst.* = src; }\nfn take_static<b: static>(s: &b str) -> &static str { s }\nstruct Pair<a, b: a> { x: &a str, y: &b str }\nimpl<a, b: a> Pair<a, b> {\n    fn choose(&self) -> &a str { if self.x.len() > 2 { self.x } else { self.y } }\n}\nstruct P<a> { s: &a str }\nimpl<a> P<a> {\n    fn or_else<b: a>(&self, alt: &b str) -> &a str { if self.s.len() > 0 { self.s } else { alt } }\n}\nfn main() {\n    s1 := \"a\".to_string();\n    s2 := \"bb\".to_string();\n    s3 := \"ccc\".to_string();\n    m := multi(&s1, &s2, &s3);\n    a1: [2]u64 = [1, 2];\n    a2: [3]u64 = [10, 20, 30];\n    pg := gen_pick(&a1, &a2);\n    mut slot: &str = &s1;\n    store(&mut slot, &s2);\n    pair := Pair { x: &s1, y: &s2 };\n    empty := \"\".to_string();\n    p := P { s: &empty };\n    println(f\"{f(\"a\", \"b\")} {fwd(&s1, &s2)} {trans(&s1, &s3)} {m.0},{m.1} {pg.len()},{pg[0]} {slot} {take_static(\"lit\")} {pair.choose()} {p.or_else(&s3)}\");\n}\n",
+    "stdout": "b bb ccc ccc,ccc 3,10 bb lit bb ccc\n",
+    "note": "Lifetime outlives bounds `<a, b: a>` work across functions, forward refs, transitive chains, multi-bounds, generics, writeback, `b: static`, structs, impls, and method-level bounds (lx2.grl)."
+  },
+  {
+    "name": "c8cb-outlives-reverse-direction-reject",
+    "source": "fn bad<a, b: a>(x: &a str, _y: &b str) -> &b str { x }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "E0010",
+    "note": "Outlives bound `b: a` is strictly directional: `&a str` cannot be returned as `&b str`."
+  },
+  {
+    "name": "c8cb-outlives-callsite-drop-shorter-reject",
+    "source": "fn f<a, b: a>(x: &a str, y: &b str) -> &a str { if x.len() > 1 { x } else { y } }\nfn main() { s1 := \"outer\".to_string(); mut r: &str = &s1; { s2 := \"inner\".to_string(); r = f(&s1, &s2); } println(r); }\n",
+    "reject": true,
+    "diagnostic": "E0008",
+    "note": "Call site propagates `y`'s loan into the `&a str` result via `b: a`, rejecting drop of `s2` while `r` is live."
+  },
+  {
+    "name": "c8cb-outlives-callsite-mut-shorter-reject",
+    "source": "fn f<a, b: a>(x: &a str, y: &b str) -> &a str { if x.len() > 1 { x } else { y } }\nfn main() { s1 := \"outer\".to_string(); mut s2 := \"inner\".to_string(); r := f(&s1, &s2); s2 = \"changed\".to_string(); println(r); }\n",
+    "reject": true,
+    "diagnostic": "E0008",
+    "note": "Mutating `s2` while `f(&s1, &s2)` result is live is rejected."
+  },
+  {
+    "name": "c8cb-outlives-outer-missing-bound-reject",
+    "source": "fn f<a, b: a>(x: &a str, y: &b str) -> &a str { if x.len() > 1 { x } else { y } }\nfn outer<a, b>(x: &a str, y: &b str) -> &a str { f(x, y) }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "E0010",
+    "note": "An outer function without `b: a` cannot forward `f(x, y)` as `&a str`."
+  },
+  {
+    "name": "c8cb-outlives-holder-local-reject",
+    "source": "struct Holder<a> { s: &a str }\nfn f<a, b: a>(x: &a str, y: &b str) -> &a str { if x.len() > 1 { x } else { y } }\nfn bad<a>(h: &mut Holder<a>, x: &a str) { loc := \"local\".to_string(); h.s = f(x, &loc); }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "E0010",
+    "note": "Storing `f(x, &loc)` into `Holder<a>` is rejected because `loc` does not outlive `a`."
+  },
+  {
+    "name": "c8cb-outlives-writeback-drop-src-reject",
+    "source": "fn store<a, b: a>(dst: &mut &a str, src: &b str) { dst.* = src; }\nfn main() { s1 := \"outer\".to_string(); mut slot: &str = &s1; { s2 := \"inner\".to_string(); store(&mut slot, &s2); } println(slot); }\n",
+    "reject": true,
+    "diagnostic": "E0008",
+    "note": "Writeback through `store<a, b: a>(&mut slot, &s2)` propagates `s2`'s loan into `slot`."
+  },
+  {
+    "name": "c8cb-outlives-static-bound-local-reject",
+    "source": "fn need_static<b: static>(_s: &b str) {}\nfn main() { loc := \"local\".to_string(); need_static(&loc); }\n",
+    "reject": true,
+    "diagnostic": "E0010",
+    "note": "Passing a local borrow to a `b: static` parameter is rejected with E0010."
+  },
+  {
+    "name": "c8cb-outlives-invariant-mut-ref-reject",
+    "source": "fn bad<a, b: a>(x: &a mut &b str) -> &a mut &a str { x }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "E0010",
+    "note": "`&mut` is invariant in its referent's lifetimes even when `b: a` holds."
   }
 ]
