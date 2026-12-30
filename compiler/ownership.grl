@@ -794,6 +794,71 @@ pub fn cursor_step(s: &State, root: u64, element: u64, field_loan: u64) -> u64 {
     }
     return parent;
 }
+// General linear exclusive cursor descent chain from `leaf_loan` up to `parent_loan`.
+// Returns `[leaf_loan, ..., parent_loan]` iff every link is a live exclusive ungrouped loan
+// whose source strictly descends within `root`, every link below `parent_loan` was created
+// inside the current loop (`> entry_max_loan`), and NO other live loan descends from `parent_loan`.
+pub fn cursor_chain(s: &State, root: u64, element: u64, parent_loan: u64, leaf_loan: u64, entry_max_loan: u64) -> []u64 {
+    empty := []u64();
+    if (s.live_ok == 0) || (root == 0) || (element == 0) || (element > s.places.len())
+        || (parent_loan == 0) || (parent_loan > s.loans.len())
+        || (leaf_loan == 0) || (leaf_loan > s.loans.len())
+        || (parent_loan == leaf_loan) {
+        return empty;
+    }
+    if !ancestor(&s, root, element) {
+        return empty;
+    }
+    mut chain := []u64();
+    mut cur := leaf_loan;
+    mut hops := 0;
+    while true {
+        if (cur == 0) || (cur > s.loans.len()) || (hops > 64) {
+            return empty;
+        }
+        ln := s.loans[cur - 1];
+        if (ln.live == 0) || (ln.mode != 1) || (ln.group != 0) {
+            return empty;
+        }
+        chain.push(cur);
+        if cur == parent_loan {
+            if ln.source != root {
+                return empty;
+            }
+            break;
+        }
+        if cur <= entry_max_loan {
+            return empty;
+        }
+        pid := ln.parent;
+        if (pid == 0) || (pid > s.loans.len()) {
+            return empty;
+        }
+        pln := s.loans[pid - 1];
+        if !ancestor(&s, pln.source, ln.source) {
+            return empty;
+        }
+        cur = pid;
+        hops += 1;
+    }
+    if chain.len() < 2 {
+        return empty;
+    }
+    for i in s.live_list.len() {
+        id := s.live_list[i];
+        mut on_chain := false;
+        for ci in chain.len() {
+            if chain[ci] == id {
+                on_chain = true;
+                break;
+            }
+        }
+        if !on_chain && loan_ancestor(&s, parent_loan, id) {
+            return empty;
+        }
+    }
+    return chain;
+}
 pub fn end_loan(s: &mut State, id: u64) -> u64 {
     if id == 0 || s.loans.len() < id {
         return 1;

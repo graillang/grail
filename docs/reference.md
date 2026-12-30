@@ -569,8 +569,10 @@ Supported pattern forms (nestable to arbitrary depth, including owned payloads):
   must-handle (`E!T`, `!T`) obligations stay enforced on every path; `_` leaves a named owner in
   place and cannot silently discard a must-handle result or linear value (E6200/E6202).
 - Matching through references uses no `ref` keyword:
-  - `match &x` (and `if`/`while`/`:= else` on `&x`) copies concrete plain-value payloads (numbers,
-    `bool`, `char`, typed enums, raw pointers) and borrows non-scalar or generic `T` payloads shared.
+  - `match &x` (and `if`/`while`/`:= else` on `&x`) follows one unified `Copy` rule: it copies
+    `Copy` payloads by value (primitives, typed enums, raw pointers, `$copy` structs/enums/distinct,
+    structural `Copy` tuples/options/arrays, shared borrows, and generic `T: Copy`, propagating any
+    borrow loans) and borrows non-`Copy` or unbounded generic `T` payloads shared (`&T`).
   - `match &mut x` borrows **every** payload and struct/tuple field exclusively (`&mut T`, plain
     values included), with disjoint field borrows (`{ a, b } := &mut s`), so `a.* += 1` updates in
     place. Refined fields cannot be bound through `&mut`.
@@ -582,7 +584,7 @@ Supported pattern forms (nestable to arbitrary depth, including owned payloads):
 - `for ... [invariant pred ...] { ... }` loops (contextual `invariant` clauses are checked on loop entry, before each `continue`, and on the loop backedge; retained after loop exit when preserved on all `break` paths; variables named `invariant` remain valid):
   - `for i in n` (iterates `0..n` with `i < n` proved as a refinement fact),
   - `for i in a..b` / `for i in a..=b`,
-  - `for x in vec` (copies scalar and shared-borrow elements `&T` / `&str` / `&[T]` / `&dyn I` by value while keeping `vec` live and preserving borrow loans; moves owned and exclusive elements out, consuming `vec`),
+  - `for x in vec` (copies `Copy` elements — primitives, `$copy` structs/enums/distinct, structural `Copy` tuples/options/arrays, shared borrows `&T` / `&str` / `&[T]` / `&dyn I`, and generic `T: Copy` — by value while keeping `vec` live and preserving borrow loans; moves non-`Copy` and unbounded generic `T` elements out, consuming `vec`),
   - `for x in &v` / `for x in &mut v` (borrows elements),
   - `for i, x in &v` / `for i, x in &mut v` (yields in-bounds index `i` and element borrow `x`).
 - **Labeled loops:** Prefix `loop`, `while`, or `for` with `'label:` and target it with
@@ -662,7 +664,8 @@ fn main() {
   `use` exceptions. Because inherent methods take precedence over interface methods in dot-call
   syntax (`x.m()`), a user interface defining a method with the same name as a standard built-in
   method (on `str`/`string`, slices/vectors, numbers, or options) never shadows the standard
-  method in either the declaring or an importing package — call the interface method explicitly via
+  method in either the declaring or an importing package — the compiler emits warning `W0008`
+  naming the shadowed in-scope interface; call the interface method explicitly via
   `Iface::method(...)` (or `mod::Iface::method(...)`), while non-colliding user interface methods
   continue to work via dot-call.
 

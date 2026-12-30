@@ -3711,8 +3711,36 @@ fn main() { f(); }
   const litOut = r54Lit.stdout + r54Lit.stderr;
   assert.ok(litOut.includes('E6221') && litOut.includes('fixed stack array') && !litOut.includes('or keep a constant integer vector read-only'), `T54 D2 msg:\n${litOut}`);
 
+  // W0008: standard-library inherent method shadowing an in-scope user interface method emits warning,
+  // explicit `Stats::sum(&v)` emits no W0008, `--deny-warnings` rejects it, and `explain W0008` documents it.
+  const w8File = join(t44dir, 'w0008_shadow.grl');
+  writeFileSync(w8File, [
+    'interface Stats { fn sum(&self) -> string; }',
+    'impl Stats for []u64 { fn sum(&self) -> string { "user".to_string() } }',
+    'fn main() { v := []u64[1, 2]; println(f"{v.sum()}"); }',
+    '',
+  ].join('\n'));
+  const rw8 = spawnSync(grail, ['check', '--no-cache', w8File], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rw8.status, 0, 'W0008 shadow check should succeed with warning');
+  const w8Out = rw8.stdout + rw8.stderr;
+  assert.ok(w8Out.includes('warning[W0008]:') && w8Out.includes('Stats::sum'), `W0008 msg:\n${w8Out}`);
+  const rw8Deny = spawnSync(grail, ['check', '--no-cache', '--deny-warnings', w8File], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rw8Deny.status, 1, 'W0008 must fail under --deny-warnings');
+  const w8Explicit = join(t44dir, 'w0008_explicit.grl');
+  writeFileSync(w8Explicit, [
+    'interface Stats { fn sum(&self) -> string; }',
+    'impl Stats for []u64 { fn sum(&self) -> string { "user".to_string() } }',
+    'fn main() { v := []u64[1, 2]; println(f"{Stats::sum(&v)}"); }',
+    '',
+  ].join('\n'));
+  const rw8Exp = spawnSync(grail, ['check', '--no-cache', '--deny-warnings', w8Explicit], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rw8Exp.status, 0, `explicit Stats::sum(&v) must emit zero W0008:\n${rw8Exp.stdout}${rw8Exp.stderr}`);
+  const rw8Explain = spawnSync(grail, ['explain', 'W0008'], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rw8Explain.status, 0);
+  assert.ok(rw8Explain.stdout.startsWith('W0008: '), `explain W0008:\n${rw8Explain.stdout}`);
+
   rmSync(t44dir, { recursive: true, force: true });
   rmSync(t38dir, { recursive: true, force: true });
-  checks += 52;
+  checks += 53;
 }
 console.log(`cli: ${checks} formatter/tool checks passed`);

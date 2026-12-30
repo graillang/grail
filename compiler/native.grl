@@ -7910,6 +7910,65 @@ fn type_is_borrow_copy(c: &mut C, ty: u64, depth: u64) -> bool {
     }
     return false;
 }
+// Unified Copy predicate across primitives, shared borrows, `$copy` structs/enums/distinct,
+// structural tuples/options/arrays, and generic `T: Copy` (preserving generic specialization
+// abstraction: an unbounded `TY_SPEC` is NOT Copy even if instantiated with `u64`).
+fn is_copy_in_scope(c: &mut C, ty: u64, depth: u64) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    if ty == 0 {
+        return true;
+    }
+    k0 := ty_kind(&mut c, ty);
+    if k0 == 10 {
+        return spec_is_copy(&mut c, ty);
+    }
+    if k0 == 9 {
+        return tparam_is_copy(&mut c, ty);
+    }
+    if ((k0 == 5) || (k0 == 7) || (k0 == 27)) && (ty_mode(&mut c, ty) == 0) {
+        return true;
+    }
+    if types::is_scalar_copy(k0) {
+        return true;
+    }
+    if k0 == 39 {
+        dd := distinct_decl(&c, ty);
+        if c.decls[dd].is_copy == 0 {
+            return false;
+        }
+        return is_copy_in_scope(&mut c, ty_arg(&mut c, ty), depth + 1);
+    }
+    if k0 == 32 {
+        return is_copy_in_scope(&mut c, ty_arg(&mut c, ty), depth + 1);
+    }
+    if k0 == 8 {
+        d := ty_arg(&mut c, ty);
+        if c.decls[d].repr != NO_TYPE {
+            return c.decls[d].drop == 0;
+        }
+        if !copy_eligible_decl(&mut c, d) || (c.decls[d].c_layout != 0) {
+            return false;
+        }
+        if (concrete_type(&mut c, ty) && !framed(&mut c, ty)) || may_hide_borrow(&mut c, ty) {
+            return false;
+        }
+        is_enum := c.decls[d].is_enum;
+        count := c.decls[d].count;
+        for i in count {
+            ft := field_type(&mut c, ty, i);
+            if (is_enum != 0) && (ft == 1) {
+                continue;
+            }
+            if !is_copy_in_scope(&mut c, ft, depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
 // Whether `ty` is a nominal struct/enum/tuple/option that holds at least one shared borrow and is
 // Copy by duplicating its shared loans (for example `(&T)?`, `(&T, u64)`, `Span<a>`).
 fn is_borrow_copy_record(c: &mut C, ty: u64) -> bool {
@@ -58158,10 +58217,84 @@ fn dr_ord_payload(c: &mut C, out: &mut []u8, pty: u64, left: &[u8], right: &[u8]
     push_bytes(&mut out, ")");
     return;
 }
-// The address a payload binding needs: a scalar binds by value, everything else as a reference to
-// the payload.
+// Whether `pat_bind_ref` on `&self` will bind a payload of type `ty` by value (unified Copy rule)
+// rather than by shared reference, evaluated safely during `$derive` expansion (before `impls_known`).
+fn dr_will_copy(c: &mut C, ty: u64, depth: u64) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    if ty == 0 {
+        return true;
+    }
+    k0 := ty_kind(&mut c, ty);
+    if k0 == 10 {
+        return spec_is_copy(&mut c, ty);
+    }
+    if k0 == 9 {
+        return tparam_is_copy(&mut c, ty);
+    }
+    if (k0 == 5) || (k0 == 27) {
+        return true;
+    }
+    if (k0 == 7) && (ty_mode(&mut c, ty) == 0) {
+        return true;
+    }
+    if types::is_scalar_copy(k0) {
+        return true;
+    }
+    if k0 == 39 {
+        dd := distinct_decl(&c, ty);
+        if c.decls[dd].is_copy == 0 {
+            return false;
+        }
+        return dr_will_copy(&mut c, ty_arg(&mut c, ty), depth + 1);
+    }
+    if k0 == 32 {
+        return dr_will_copy(&mut c, ty_arg(&mut c, ty), depth + 1);
+    }
+    if k0 == 8 {
+        d := ty_arg(&mut c, ty);
+        if c.decls[d].repr != NO_TYPE {
+            return c.decls[d].drop == 0;
+        }
+        if (c.decls[d].c_layout != 0) || (c.decls[d].opaque != 0) || (c.decls[d].drop != 0) {
+            return false;
+        }
+        is_struct_agg := same(c.decls[d].module, ".tuple") || same(c.decls[d].module, ".option");
+        if !is_struct_agg && (c.decls[d].is_copy == 0) {
+            return false;
+        }
+        if may_hide_borrow(&mut c, ty) {
+            return false;
+        }
+        count := c.decls[d].count;
+        if count == 0 {
+            targs := type_args(&mut c, ty);
+            for i in targs.len() {
+                if !dr_will_copy(&mut c, targs[i], depth + 1) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        is_enum := c.decls[d].is_enum;
+        for i in count {
+            ft := field_type(&mut c, ty, i);
+            if (is_enum != 0) && (ft == 1) {
+                continue;
+            }
+            if !dr_will_copy(&mut c, ft, depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+// The address a payload binding needs: a Copy payload binds by value under `match self`, so the
+// interface call takes its address; non-Copy payloads already bind as `&T`.
 fn dr_bind_ref(c: &mut C, out: &mut []u8, pty: u64, name: &[u8]) {
-    if scalar(&mut c, pty) {
+    if dr_will_copy(&mut c, pty, 0) {
         push_bytes(&mut out, "&");
     }
     push_bytes(&mut out, name);
@@ -69746,7 +69879,10 @@ fn infer_type(c: &mut C, formal: u64, actual: u64, map: &mut []u64) {
         return;
     }
     if (k == 27) && (ak == 7) {
-        inner := ty_arg(&mut c, actual);
+        mut inner := ty_arg(&mut c, actual);
+        while ty_kind(&mut c, inner) == 38 {
+            inner = ty_arg(&mut c, inner);
+        }
         ik := ty_kind(&mut c, inner);
         fm := ty_mode(&mut c, formal);
         am := ty_mode(&mut c, actual);
@@ -69766,7 +69902,10 @@ fn infer_type(c: &mut C, formal: u64, actual: u64, map: &mut []u64) {
         }
     }
     if (k == 5) && (ak == 7) {
-        inner := ty_arg(&mut c, actual);
+        mut inner := ty_arg(&mut c, actual);
+        while ty_kind(&mut c, inner) == 38 {
+            inner = ty_arg(&mut c, inner);
+        }
         ik := ty_kind(&mut c, inner);
         fm := ty_mode(&mut c, formal);
         am := ty_mode(&mut c, actual);
@@ -69799,10 +69938,48 @@ fn infer_type(c: &mut C, formal: u64, actual: u64, map: &mut []u64) {
     }
     if (k == 6) || (k == 27) || (k == 7) || (k == 13) || (k == 16) || (k == 29) || (k == 34) || (k == 38) {
         if (ty_kind(&mut c, arg) == 9) && !mentions_unbound(&mut c, formal, &map) {
-            require_type(&mut c, actual, bind_types(&mut c, formal, &map));
+            want_bound := bind_types(&mut c, formal, &map);
+            mut act_check := actual;
+            if (k == 7) && (ty_kind(&mut c, want_bound) == 7) {
+                want_inner := ty_arg(&mut c, want_bound);
+                mut cur_aa := ty_arg(&mut c, actual);
+                while (ty_kind(&mut c, cur_aa) == 38) && (same_type(&mut c, cur_aa, want_inner) == 0) {
+                    cur_aa = ty_arg(&mut c, cur_aa);
+                }
+                if same_type(&mut c, cur_aa, want_inner) != 0 {
+                    act_check = reference_type(&mut c, cur_aa, ty_mode(&mut c, actual));
+                }
+            }
+            require_type(&mut c, act_check, want_bound);
             return;
         }
-        aa := ty_arg(&mut c, actual);
+        mut aa := ty_arg(&mut c, actual);
+        if (k == 7) && (ty_kind(&mut c, aa) == 38) {
+            // `&Box<...X>` auto-derefs to `&X` during generic inference whenever the formal
+            // referent is not an unbound type parameter (so `&T` still binds `T = Box<X>`,
+            // while `&W<T>` / `&Box<W<T>>` peels excess `Box` layers just like concrete calls).
+            mut fcore := arg;
+            mut fdepth := 0;
+            while ty_kind(&mut c, fcore) == 38 {
+                fcore = ty_arg(&mut c, fcore);
+                fdepth += 1;
+            }
+            if ty_kind(&mut c, fcore) != 9 {
+                mut acore := aa;
+                mut adepth := 0;
+                while ty_kind(&mut c, acore) == 38 {
+                    acore = ty_arg(&mut c, acore);
+                    adepth += 1;
+                }
+                if adepth > fdepth {
+                    mut peel := adepth - fdepth;
+                    while peel != 0 {
+                        aa = ty_arg(&mut c, aa);
+                        peel -= 1;
+                    }
+                }
+            }
+        }
         infer_type(&mut c, arg, aa, &mut map);
         return;
     }
@@ -76298,6 +76475,17 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
                 sources[i] = pair.t;
             }
             if (types != 0) && (c.raw == 0) {
+                if (same_type(&mut c, argtypes[i], expected) == 0)
+                    && (ty_kind(&mut c, argtypes[i]) == 7)
+                    && (ty_kind(&mut c, ty_arg(&mut c, argtypes[i])) == 38)
+                    && ((ty_kind(&mut c, expected) == 7) || (ty_kind(&mut c, expected) == 27) || (ty_kind(&mut c, expected) == 5)) {
+                    adopted := adopt_value(&mut c, val(args[i], argtypes[i]), spans[2 * i], spans[2 * i + 1], expected);
+                    if adopted.ty != argtypes[i] {
+                        args[i] = adopted.t;
+                        argtypes[i] = adopted.ty;
+                        sources[i] = adopted.t;
+                    }
+                }
                 if (ty_kind(&mut c, expected) == 27) || (ty_kind(&mut c, expected) == 5) {
                     cv := coerce_view(&mut c, val(args[i], argtypes[i]), expected);
                     if cv.ty != argtypes[i] {
@@ -80033,6 +80221,15 @@ fn record_text(c: &mut C, acc: u64, value: u64, ty0: u64, depth: u64) -> bool {
         array_text(&mut c, acc, value, ty, depth);
         return true;
     }
+    if (k == 7) && (borrowed_object(&mut c, ty) == 0) {
+        inner := base_type(&mut c, ty_arg(&mut c, ty));
+        if !nested_text_ok(&mut c, inner, depth + 1) {
+            return false;
+        }
+        part := ref_load(&mut c, value, inner);
+        format_nested_text(&mut c, acc, part, inner, depth);
+        return true;
+    }
     if k == 38 {
         inner := base_type(&mut c, ty_arg(&mut c, ty));
         if !nested_text_ok(&mut c, inner, depth + 1) {
@@ -80189,7 +80386,7 @@ fn record_text_ok(c: &mut C, ty0: u64, depth: u64) -> bool {
     if is_array(&mut c, ty) {
         return nested_text_ok(&mut c, array_elem(&mut c, ty), depth + 1);
     }
-    if (k == 38) || (k == 6) || (k == 27) {
+    if ((k == 7) && (borrowed_object(&mut c, ty) == 0)) || (k == 38) || (k == 6) || (k == 27) {
         return nested_text_ok(&mut c, ty_arg(&mut c, ty), depth + 1);
     }
     if k != 8 {
@@ -80763,6 +80960,17 @@ fn print_value_inner(c: &mut C, input: Val, newline: u64, keep: u64) {
     if (k == 6) || (k == 27) {
         code := element_code(&mut c, value.ty);
         if code == 0 {
+            elem_k := ty_kind(&mut c, base_type(&mut c, ty_arg(&mut c, value.ty)));
+            if (elem_k == 7) && record_text_ok(&mut c, value.ty, 0) {
+                acc := invoke(&mut c, "rt_new", []u64());
+                record_text(&mut c, acc, value.t, value.ty, 0);
+                line := imm(&mut c, newline);
+                invoke(&mut c, "rt_print_acc", two(acc, line));
+                if keep == 0 {
+                    release_temporary(&mut c, original);
+                }
+                return;
+            }
             fail(&mut c, "print requires vector elements that can be printed");
         }
         acc := invoke(&mut c, "rt_new", []u64());
@@ -82499,7 +82707,24 @@ fn builtin(c: &mut C, id: u64, expected: u64) -> Val {
         return task_scope_builtin(&mut c);
     }
     builtin_at := if c.pos >= 2 { c.pos - 2 } else { 0 };
-    a := expr(&mut c, 0);
+    mut inner_exp := NO_TYPE;
+    if id == 31 {
+        eff := unwrap_expected_or(&mut c, expected, EXPECT_MUTEX, 0);
+        if (eff != NO_TYPE) && (eff != 0) && is_type_id(eff) && (ty_kind(&mut c, eff) == 13) {
+            inner_exp = ty_arg(&mut c, eff);
+        }
+    } else if id == 30 {
+        eff := unwrap_expected_or(&mut c, expected, EXPECT_ATOMIC, 0);
+        if (eff != NO_TYPE) && (eff != 0) && is_type_id(eff) && (ty_kind(&mut c, eff) == 11) {
+            inner_exp = ty_arg(&mut c, eff);
+        }
+    }
+    arg_start := c.pos;
+    mut a := expr_expected(&mut c, 0, inner_exp);
+    arg_end := c.pos;
+    if inner_exp != NO_TYPE {
+        a = adopt_value(&mut c, a, arg_start, arg_end, inner_exp);
+    }
     if id == 32 {
         return parallel_map_builtin(&mut c, a);
     }
@@ -85298,6 +85523,8 @@ const EXPECT_ENUM: u64 = 7;
 const EXPECT_DECL: u64 = 8;
 const EXPECT_STR_REF: u64 = 9;
 const EXPECT_STR_VIEW: u64 = 10;
+const EXPECT_MUTEX: u64 = 11;
+const EXPECT_ATOMIC: u64 = 12;
 
 fn matches_expected_goal(c: &mut C, ty: u64, goal: u64, extra: u64) -> bool {
     if (ty == 0) || (ty == NO_TYPE) || !is_type_id(ty) {
@@ -85343,6 +85570,12 @@ fn matches_expected_goal(c: &mut C, ty: u64, goal: u64, extra: u64) -> bool {
             return true;
         }
         return (k == 27) && (ty_mode(&mut c, t) == 0) && byte_elem(&mut c, ty_arg(&mut c, t));
+    }
+    if goal == EXPECT_MUTEX {
+        return k == 13;
+    }
+    if goal == EXPECT_ATOMIC {
+        return k == 11;
     }
     return false;
 }
@@ -94665,6 +94898,40 @@ fn pat_bind_referent(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, ty0
     c.pat_in_packed = old_packed;
 }
 
+// Copy a Copy value out of a shared-reference pattern match (`match &x`) as an owned value.
+// Framed Copy structs/enums/tuples/options/arrays/SIMD are copied into a fresh frame; shared
+// borrows and generic `T: Copy` values propagate any loans from `owner_slot`.
+fn pat_ref_copy_val(c: &mut C, slot: u64, ty0: u64, bmut: u64, owner_slot: u64) -> u64 {
+    ty := base_type(&mut c, ty0);
+    rty := repr_ty(&mut c, ty);
+    tk := ty_kind(&mut c, rty);
+    is_reflike := (tk == 5) || (tk == 27) || (tk == 7);
+    if framed(&mut c, rty) && (tk != 5) && (tk != 27) {
+        bslot := frame_copy(&mut c, slot, rty);
+        own(&mut c, bslot, ty0);
+        if (bmut == 0) && valid_enum_has(&c, slot) {
+            valid_enum_mark(&mut c, bslot);
+        }
+        projected_source(&mut c, place_of(&mut c, owner_slot), bslot, ty0);
+        return bslot;
+    }
+    mut bslot := slot;
+    if (bmut != 0) || (is_reflike && ((bslot == owner_slot) || is_local_slot(&mut c, bslot))) {
+        bslot = fresh(&mut c);
+        pat_copy_slot(&mut c, bslot, slot, ty);
+    }
+    if is_reflike || (ty_kind(&mut c, ty0) == 9) || contains_borrow(&mut c, ty0, 0) || may_hide_borrow(&mut c, ty0) {
+        own(&mut c, bslot, ty0);
+        projected_source(&mut c, place_of(&mut c, owner_slot), bslot, ty0);
+    }
+    return bslot;
+}
+fn pat_ref_should_copy(c: &mut C, ty0: u64, refmode: u64) -> bool {
+    if (ty_kind(&mut c, ty0) == 5) || (ty_kind(&mut c, ty0) == 27) {
+        return true;
+    }
+    return (refmode == 0) && is_copy_in_scope(&mut c, ty0, 0);
+}
 // Borrowed Phase 2 binding: used for `match &x`, `match &mut x`, slices, AND match guards!
 // NEVER moves, drops, or frees anything.
 fn pat_bind_ref(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, addr_slot: u64, ty0: u64, refmode: u64, owner_slot: u64, parent_place: u64, out: &mut PatBinds) {
@@ -94684,17 +94951,8 @@ fn pat_bind_ref(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, addr_slo
     }
     if pk == patterns::PAT_BIND {
         bmut := p.flags & patterns::PF_MUT;
-        if (scalar(&mut c, ty0) && (refmode == 0)) || ((ty_kind(&mut c, ty0) == 5) || (ty_kind(&mut c, ty0) == 27)) {
-            is_reflike := (ty_kind(&mut c, ty) == 5) || (ty_kind(&mut c, ty) == 27) || (ty_kind(&mut c, ty) == 7);
-            mut bslot := slot;
-            if (bmut != 0) || (is_reflike && ((bslot == owner_slot) || is_local_slot(&mut c, bslot))) {
-                bslot = fresh(&mut c);
-                pat_copy_slot(&mut c, bslot, slot, ty);
-            }
-            if is_reflike {
-                own(&mut c, bslot, ty0);
-                projected_source(&mut c, place_of(&mut c, owner_slot), bslot, ty0);
-            }
+        if pat_ref_should_copy(&mut c, ty0, refmode) {
+            bslot := pat_ref_copy_val(&mut c, slot, ty0, bmut, owner_slot);
             out.names.push(p.name.clone());
             out.slots.push(bslot);
             out.tys.push(ty0);
@@ -94712,17 +94970,8 @@ fn pat_bind_ref(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, addr_slo
     if pk == patterns::PAT_AS {
         pat_bind_ref(&mut c, a, p.kids[0], slot, addr_slot, ty0, refmode, owner_slot, cur_place, out);
         bmut := p.flags & patterns::PF_MUT;
-        if (scalar(&mut c, ty0) && (refmode == 0)) || ((ty_kind(&mut c, ty0) == 5) || (ty_kind(&mut c, ty0) == 27)) {
-            is_reflike := (ty_kind(&mut c, ty) == 5) || (ty_kind(&mut c, ty) == 27) || (ty_kind(&mut c, ty) == 7);
-            mut bslot := slot;
-            if (bmut != 0) || (is_reflike && ((bslot == owner_slot) || is_local_slot(&mut c, bslot))) {
-                bslot = fresh(&mut c);
-                pat_copy_slot(&mut c, bslot, slot, ty);
-            }
-            if is_reflike {
-                own(&mut c, bslot, ty0);
-                projected_source(&mut c, place_of(&mut c, owner_slot), bslot, ty0);
-            }
+        if pat_ref_should_copy(&mut c, ty0, refmode) {
+            bslot := pat_ref_copy_val(&mut c, slot, ty0, bmut, owner_slot);
             out.names.push(p.name.clone());
             out.slots.push(bslot);
             out.tys.push(ty0);
@@ -94818,12 +95067,11 @@ fn pat_bind_ref(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, addr_slo
                 return;
             }
             pty := field_type(&mut c, ty, p.resolved_tag);
-            if scalar(&mut c, pty) && (refmode == 0) {
+            if pat_ref_should_copy(&mut c, pty, refmode) {
                 pv := payload_load(&mut c, slot, ty, pty);
-                own(&mut c, pv, pty);
-                projected_source(&mut c, place_of(&mut c, owner_slot), pv, pty);
+                bslot := pat_ref_copy_val(&mut c, pv, pty, bmut, owner_slot);
                 out.names.push(p.name.clone());
-                out.slots.push(pv);
+                out.slots.push(bslot);
                 out.tys.push(pty);
                 out.muts.push(bmut);
             } else {
@@ -94838,11 +95086,10 @@ fn pat_bind_ref(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, addr_slo
             return;
         }
         // Inside `Err(e: E1)`: outer PAT_VARIANT already extracted `(slot, addr_slot)` for `E1`!
-        if scalar(&mut c, p.resolved_sub_ty) && (refmode == 0) {
-            own(&mut c, slot, p.resolved_sub_ty);
-            projected_source(&mut c, place_of(&mut c, owner_slot), slot, p.resolved_sub_ty);
+        if pat_ref_should_copy(&mut c, p.resolved_sub_ty, refmode) {
+            bslot := pat_ref_copy_val(&mut c, slot, p.resolved_sub_ty, bmut, owner_slot);
             out.names.push(p.name.clone());
-            out.slots.push(slot);
+            out.slots.push(bslot);
             out.tys.push(p.resolved_sub_ty);
             out.muts.push(bmut);
         } else {
@@ -98162,6 +98409,61 @@ fn array_slice_method(c: &mut C, ty: u64, name: &[u8]) -> u64 {
     }
     return 0;
 }
+// Standard library / built-in interface modules excluded from user-interface shadowing warnings.
+fn is_std_interface_module(m: &[u8]) -> bool {
+    return same(m, ".builtin") || same(m, "core") || same(m, "clone") || same(m, "default")
+        || same(m, "debug") || same(m, "eq") || same(m, "ord") || same(m, "order")
+        || same(m, "hash") || same(m, "iter") || same(m, "ops") || same(m, "drop")
+        || same(m, "strings") || same(m, "vecs") || same(m, "bytes") || same(m, "math")
+        || same(m, "sync") || same(m, "hashmap") || same(m, "fmt");
+}
+// Warn (W0008) when a built-in or standard-library method on a receiver type shadows an in-scope
+// user-defined interface method of the same name.
+fn warn_shadowed_interface_method(c: &mut C, xty: u64, name: &[u8], pos: u64, shadow_kind: &[u8]) {
+    if (c.raw != 0) || (c.validating != 0) || (ty_kind(&mut c, xty) == 10) || (ty_kind(&mut c, xty) == 9) {
+        return;
+    }
+    concrete := base_type(&mut c, xty);
+    for i in c.implementations.len() {
+        ic := c.implementations[i].contract;
+        if (ic == 0) || (ic > c.interfaces.len()) {
+            continue;
+        }
+        im := c.interfaces[ic - 1].module.clone();
+        if is_std_interface_module(im) {
+            continue;
+        }
+        if !interface_in_scope(&mut c, ic) {
+            continue;
+        }
+        candidate := private_module(".impl_", i + 1);
+        if find_func(&mut c, candidate, name) == 0 {
+            continue;
+        }
+        if !impl_match(&mut c, i + 1, concrete).0 {
+            continue;
+        }
+        iname := c.interfaces[ic - 1].name.clone();
+        mut msg := copy_bytes("method `");
+        push_bytes(&mut msg, name);
+        push_bytes(&mut msg, "` on `");
+        push_bytes(&mut msg, source_type_name(&mut c, xty));
+        push_bytes(&mut msg, "` resolves to ");
+        push_bytes(&mut msg, shadow_kind);
+        push_bytes(&mut msg, ", shadowing in-scope interface `");
+        push_bytes(&mut msg, iname);
+        push_bytes(&mut msg, "::");
+        push_bytes(&mut msg, name);
+        push_bytes(&mut msg, "`");
+        mut help := copy_bytes("call `");
+        push_bytes(&mut help, iname);
+        push_bytes(&mut help, "::");
+        push_bytes(&mut help, name);
+        push_bytes(&mut help, "(&x)` to dispatch to the interface method");
+        warn_at(&mut c, pos, "W0008", msg, help);
+        return;
+    }
+}
 fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
     lstart := c.method_lstart;
     // ' '.is_whitespace(): a bare character literal receiver of a char method is a char.
@@ -98780,6 +99082,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
         fail_at(&mut c, dot_at, msg);
     }
     if ((xty == 0) || (k == 18) || (k == 19) || (k == 21) || (k == 22)) && scalar_postfix_name(name) {
+        warn_shadowed_interface_method(&mut c, xty, name, dot_at + 1, "the built-in method");
         result := scalar_method(&mut c, xt, xty, name, lstart, dot_at, targ);
         // Widening and other bit-preserving conversions can reuse the receiver's word. After
         // auto-deref that slot still names the borrowed place: read it, but return just the value.
@@ -98939,6 +99242,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
         return own(&mut c, out, 3);
     }
     if (c.raw == 0) && (is_str(&mut c, xty) || (k == 4)) && (same(name, "bytes") || same(name, "to_string") || same(name, "clone")) {
+        warn_shadowed_interface_method(&mut c, xty, name, dot_at + 1, "the built-in method");
         expect(&mut c, ")");
         if same(name, "bytes") {
             vt := view_type_of(&mut c);
@@ -98955,6 +99259,9 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
         return own(&mut c, slot, 3);
     }
     if (c.raw == 0) && same(name, "clone") {
+        if (k == 3) || (((k == 5) || (k == 27)) && (ty_mode(&mut c, xty) == 0)) || ((k == 6) && plain_copy_elem(&mut c, ty_arg(&mut c, xty))) {
+            warn_shadowed_interface_method(&mut c, xty, name, dot_at + 1, "the built-in method");
+        }
         if k == 3 {
             expect(&mut c, ")");
             slot := apply(&mut c, "rt_copy", one(xt));
@@ -99068,6 +99375,9 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
         }
         if method != 0 {
             mhome := c.funcs[method - 1].home.clone();
+            if is_s15_std_module(mhome) || same(mhome, "core") {
+                warn_shadowed_interface_method(&mut c, xty, name, dot_at + 1, "the standard library method");
+            }
             if !is_s15_std_module(mhome) {
                 mark_use_module(&mut c, mhome);
             }
@@ -99215,6 +99525,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
                         prev_clone := same(c.interfaces[prev_c - 1].module, "clone");
                         cur_clone := same(c.interfaces[contract - 1].module, "clone");
                         if same(name, "clone") && is_s15_builtin_clone_ty(&mut c, concrete) && (prev_clone != cur_clone) {
+                            warn_shadowed_interface_method(&mut c, xty, name, dot_at + 1, "the standard `clone::Clone` method");
                             if cur_clone {
                                 owner = candidate;
                                 method = m2;
@@ -103361,9 +103672,10 @@ fn primary_operand_slow(c: &mut C, expected: u64, k: u64) -> Val {
             // before the variant constructor of the same name (a type may have both).
             owner := private_module(".inherent_", d - 1);
             if find_func(&mut c, owner, third) != 0 {
-                if (expected != NO_TYPE) && (expected != 0) && is_type_id(expected) && (ty_kind(&mut c, expected) == 8)
-                    && (ty_arg(&mut c, expected) == d - 1) {
-                    c.call_self_hint = expected;
+                eff := unwrap_expected_or(&mut c, expected, EXPECT_DECL, d - 1);
+                if (eff != NO_TYPE) && (eff != 0) && is_type_id(eff) && (ty_kind(&mut c, eff) == 8)
+                    && (ty_arg(&mut c, eff) == d - 1) {
+                    c.call_self_hint = eff;
                 }
                 return call(&mut c, owner, third);
             }
@@ -103533,9 +103845,10 @@ fn primary_operand_slow(c: &mut C, expected: u64, k: u64) -> Val {
             if find_func(&mut c, owner, second) != 0 {
                 // `s: BitSet<Flag> = BitSet::empty()`: the expected type fixes the type's own
                 // parameters, which no argument names.
-                if (expected != NO_TYPE) && (expected != 0) && is_type_id(expected) && (ty_kind(&mut c, expected) == 8)
-                    && (ty_arg(&mut c, expected) == d - 1) {
-                    c.call_self_hint = expected;
+                eff := unwrap_expected_or(&mut c, expected, EXPECT_DECL, d - 1);
+                if (eff != NO_TYPE) && (eff != 0) && is_type_id(eff) && (ty_kind(&mut c, eff) == 8)
+                    && (ty_arg(&mut c, eff) == d - 1) {
+                    c.call_self_hint = eff;
                 }
                 return call(&mut c, owner, second);
             }
@@ -114156,12 +114469,13 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
                     byref = 1;
                     refmode = ty_mode(&mut c, v.ty);
                 } else if !array_read_elem(&mut c, elemty) {
-                    eb := base_type(&mut c, elemty);
-                    ebk := ty_kind(&mut c, eb);
-                    shared_arr_elem := (((ebk == 5) || (ebk == 27) || (borrowed_object(&mut c, eb) != 0))
-                        && (ty_mode(&mut c, eb) == 0)) || is_borrow_copy_record(&mut c, elemty);
-                    if shared_arr_elem {
-                        shared_copy = 1;
+                    if is_copy_in_scope(&mut c, elemty, 0) {
+                        may_borrow_arr := contains_borrow(&mut c, elemty, 0)
+                            || may_hide_borrow(&mut c, elemty)
+                            || ((ty_kind(&mut c, elemty) == 9) && ((ty_mode(&mut c, elemty) & 8) == 0));
+                        if may_borrow_arr {
+                            shared_copy = 1;
+                        }
                     } else {
                         owned := move_value(&mut c, v);
                         bind(&mut c, copy_bytes("__iterated"), owned.ty, owned.t, 0);
@@ -114227,9 +114541,11 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
                     // copy out by value without consuming the vector, carrying the vector's
                     // guard bonds via `projected_source`.
                     ak := ty_kind(&mut c, a);
-                    shared_elem := ((ak == 5) || (ak == 7) || (ak == 27)) && (ty_mode(&mut c, a) == 0);
-                    copy_elem := scalar(&mut c, a) || (((ak != 10) || spec_is_copy(&mut c, a)) && type_is_copy(&mut c, a, 0));
-                    if shared_elem && (ty_kind(&mut c, v.ty) == 6) {
+                    copy_elem := is_copy_in_scope(&mut c, a, 0);
+                    may_borrow_elem := contains_borrow(&mut c, a, 0)
+                        || may_hide_borrow(&mut c, a)
+                        || ((ak == 9) && ((ty_mode(&mut c, a) & 8) == 0));
+                    if copy_elem && may_borrow_elem && (ty_kind(&mut c, v.ty) == 6) {
                         shared_copy = 1;
                     } else if (!copy_elem) && (ty_kind(&mut c, v.ty) == 6) {
                         owned := move_value(&mut c, v);
@@ -114578,12 +114894,27 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
                 projected_source(&mut c, place_of(&mut c, seq), element, elemty);
                 bind(&mut c, name, elemty, element, 0);
             } else if shared_copy != 0 {
-                element := frame_copy(&mut c, at, elemty);
+                element := if is_array(&mut c, base_type(&mut c, elemty)) || framed(&mut c, elemty) {
+                    frame_copy(&mut c, at, elemty)
+                } else {
+                    array_load_elem(&mut c, at, elemty)
+                };
                 own(&mut c, element, elemty);
                 projected_source(&mut c, place_of(&mut c, seq), element, elemty);
                 bind(&mut c, name, elemty, element, 0);
             } else {
-                element := array_load_elem(&mut c, at, elemty);
+                mut element := 0;
+                if is_array(&mut c, base_type(&mut c, elemty)) {
+                    element = array_fresh_copy(&mut c, at, elemty);
+                    c.array_fresh.push(element);
+                    own(&mut c, element, elemty);
+                } else if framed(&mut c, elemty) {
+                    element = frame_copy(&mut c, at, elemty);
+                    c.temps.push(element);
+                    copy_place(&mut c, element, elemty);
+                } else {
+                    element = array_load_elem(&mut c, at, elemty);
+                }
                 if (c.raw == 0) && (contains_borrow(&mut c, elemty, 0) || may_hide_borrow(&mut c, elemty)) {
                     own(&mut c, element, elemty);
                     projected_source(&mut c, place_of(&mut c, seq), element, elemty);
@@ -114673,17 +115004,26 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
                     if (width != 0) && (bytewise == 0) {
                         // The element's words, read in place; owning them copies them to a box.
                         element = flat_element(&mut c, seq, i, width, whole);
-                        if (consume == 0) && (shared_copy == 0) && !scalar(&mut c, elemty) && type_is_copy(&mut c, elemty, 0) {
-                            if is_array(&mut c, base_type(&mut c, elemty)) {
+                        eb := base_type(&mut c, elemty);
+                        ebk := ty_kind(&mut c, eb);
+                        if (consume == 0) && !scalar(&mut c, eb) && is_copy_in_scope(&mut c, elemty, 0) {
+                            if (shared_copy != 0) && ((ebk == 5) || (ebk == 27)) {
+                                element = view_of(&mut c, element);
+                                copied_elem = true;
+                            } else if is_array(&mut c, eb) {
                                 copied := array_fresh_copy(&mut c, element, elemty);
                                 c.array_fresh.push(copied);
-                                own(&mut c, copied, elemty);
+                                if shared_copy == 0 {
+                                    own(&mut c, copied, elemty);
+                                }
                                 element = copied;
                                 copied_elem = true;
                             } else if framed(&mut c, elemty) {
                                 copied := frame_copy(&mut c, element, elemty);
                                 c.temps.push(copied);
-                                copy_place(&mut c, copied, elemty);
+                                if shared_copy == 0 {
+                                    copy_place(&mut c, copied, elemty);
+                                }
                                 element = copied;
                                 copied_elem = true;
                             }
@@ -114709,8 +115049,8 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
                         }
                     }
                     if shared_copy != 0 {
-                        ek := ty_kind(&mut c, elemty);
-                        if (ek == 5) || (ek == 27) {
+                        ebk2 := ty_kind(&mut c, base_type(&mut c, elemty));
+                        if !copied_elem && ((ebk2 == 5) || (ebk2 == 27)) {
                             element = view_of(&mut c, element);
                         }
                         own(&mut c, element, elemty);
@@ -115712,6 +116052,233 @@ fn cursor_descent(c: &mut C, slot: u64, rhs: Val, start: u64, end: u64, loans: u
     }
     return found;
 }
+// General sound cursor descent through loop-local pattern/projection reborrows, such as
+// `while Some(n) := cur { cur = &mut n.next; }` (or nested `if Some(m) := &mut n.next`).
+// Requires:
+// 1. RHS is a pure `&mut base(.field | .* | [expr])+` projection path (no calls).
+// 2. Neither the cursor's referent type nor the base local's referent type can hold/hide borrows.
+// 3. The live loans from `rhs` up to `cur`'s sole live exclusive loan `L0` form one linear chain
+//    of strictly descending exclusive ungrouped loans, every link below `L0` created inside the
+//    innermost loop (`> entry_max_loan`), with ZERO other live loans descending from `L0`.
+// 4. Every intermediate live holder on the chain is a loop-local `&mut` resource (`>= loop_mark`)
+//    that is consumed (marked moved and its loan ended) when the step completes, so any subsequent
+//    use of `n` in the body is rejected with E0006.
+fn cursor_pattern_descent(c: &mut C, slot: u64, rhs: Val, start: u64, end: u64, loans: u64, consume_out: &mut []u64) -> bool {
+    if (c.loop_frames.len() == 0) || (end < start + 5)
+        || !is_at(&mut c, start, "&") || !is_at(&mut c, start + 1, "mut")
+        || (kind_at(&mut c, start + 2) != 1) {
+        return false;
+    }
+    mut ti := start + 3;
+    mut steps := 0;
+    while ti < end {
+        tk := kind_at(&mut c, ti);
+        if tk == 46 {
+            if ti + 1 >= end {
+                return false;
+            }
+            nk := kind_at(&mut c, ti + 1);
+            if nk == 42 {
+                ti += 2;
+                steps += 1;
+            } else if (nk == 1) || (nk == 2) {
+                if (ti + 2 < end) && ((kind_at(&mut c, ti + 2) == 40) || (kind_at(&mut c, ti + 2) == 60)) {
+                    return false;
+                }
+                ti += 2;
+                steps += 1;
+            } else {
+                return false;
+            }
+        } else if tk == 91 {
+            mut bdepth: i64 = 1;
+            ti += 1;
+            while (ti < end) && (bdepth > 0) {
+                bk := kind_at(&mut c, ti);
+                if (bk == 91) || (bk == 40) || (bk == 123) {
+                    bdepth += 1;
+                } else if (bk == 93) || (bk == 41) || (bk == 125) {
+                    bdepth -= 1;
+                    if bdepth < 0 {
+                        return false;
+                    }
+                }
+                ti += 1;
+            }
+            if bdepth != 0 {
+                return false;
+            }
+            steps += 1;
+        } else {
+            return false;
+        }
+    }
+    if steps == 0 {
+        return false;
+    }
+    bl := find_local(&mut c, tok_text(&mut c, start + 2));
+    if bl == 0 {
+        return false;
+    }
+    bty := local_ty(&mut c, bl - 1);
+    if (ty_kind(&mut c, bty) != 7) || (ty_mode(&mut c, bty) != 1) {
+        return false;
+    }
+    binner := ty_arg(&mut c, bty);
+    if contains_borrow(&mut c, binner, 0) || may_hide_borrow(&mut c, binner) {
+        return false;
+    }
+    ty := ty_arg(&mut c, rhs.ty);
+    tk := ty_kind(&mut c, ty);
+    if !((tk == 8) || (tk == 38) || (tk == 6) || (tk == 32))
+        || contains_borrow(&mut c, ty, 0) || may_hide_borrow(&mut c, ty) {
+        return false;
+    }
+    holder := place_of(&mut c, slot);
+    result := place_of(&mut c, rhs.t);
+    root := target_of(&mut c, slot);
+    element := target_of(&mut c, rhs.t);
+    if (holder == 0) || (result == 0) || (root == 0) || (element == 0)
+        || (ownership::status(&c.check, holder) != 1)
+        || (ownership::status(&c.check, result) != 1) {
+        return false;
+    }
+    mut parent_loan := 0;
+    for i in c.bonds.len() {
+        b := c.bonds[i];
+        if (b.holder == holder) && (loan_live(&mut c, b.loan) != 0) {
+            if (b.guard != 0) || ((parent_loan != 0) && (parent_loan != b.loan)) {
+                return false;
+            }
+            parent_loan = b.loan;
+        }
+    }
+    mut leaf_loan := 0;
+    for i in c.bonds.len() {
+        b := c.bonds[i];
+        if (b.holder == result) && (loan_live(&mut c, b.loan) != 0) {
+            if (b.guard != 0) || ((leaf_loan != 0) && (leaf_loan != b.loan)) {
+                return false;
+            }
+            leaf_loan = b.loan;
+        }
+    }
+    if (parent_loan == 0) || (leaf_loan == 0) || (leaf_loan <= loans) {
+        return false;
+    }
+    lf_idx := c.loop_frames.len() - 1;
+    if c.defers.len() > c.loop_frames[lf_idx].defers {
+        return false;
+    }
+    entry_max_loan := c.loop_frames[lf_idx].entry_max_loan;
+    loop_mark := c.loop_frames[lf_idx].mark;
+    chain := ownership::cursor_chain(&c.check, root, element, parent_loan, leaf_loan, entry_max_loan);
+    if chain.len() < 2 {
+        return false;
+    }
+    // No unrelated live loan may have been created during this RHS expression.
+    for li in loans..c.check.loans.len() {
+        if c.check.loans[li].live != 0 {
+            mut on_chain := false;
+            for ci in chain.len() {
+                if chain[ci] == li + 1 {
+                    on_chain = true;
+                    break;
+                }
+            }
+            if !on_chain {
+                return false;
+            }
+        }
+    }
+    // Check all bonds referencing `parent_loan` (moved aliases must never be named again).
+    for i in c.bonds.len() {
+        b := c.bonds[i];
+        if (b.loan == parent_loan) && (b.holder != holder) {
+            if ownership::status(&c.check, b.holder) != 2 {
+                return false;
+            }
+            if cursor_alias_live(&mut c, b.holder, end) {
+                return false;
+            }
+        }
+    }
+    // Collect intermediate live loop-local holders in deepest-first order (`chain[0]` .. `chain[n-2]`).
+    for ci in (chain.len() - 1) {
+        lid := chain[ci];
+        for i in c.bonds.len() {
+            b := c.bonds[i];
+            if b.loan != lid {
+                continue;
+            }
+            if b.holder == result {
+                if b.guard != 0 {
+                    return false;
+                }
+                continue;
+            }
+            st := ownership::status(&c.check, b.holder);
+            if st == 2 {
+                if cursor_alias_live(&mut c, b.holder, end) {
+                    return false;
+                }
+            } else if st == 1 {
+                if b.guard != 0 {
+                    return false;
+                }
+                if cursor_alias_live(&mut c, b.holder, end) {
+                    return false;
+                }
+                mut rfound := 0;
+                mut ri := loop_mark;
+                while ri < c.resources.len() {
+                    if (c.resources[ri].place == b.holder) && (c.resources[ri].base == 0) {
+                        rfound = ri + 1;
+                        break;
+                    }
+                    ri += 1;
+                }
+                if rfound == 0 {
+                    return false;
+                }
+                rflag := c.resources[rfound - 1].flag;
+                rty := c.resources[rfound - 1].ty;
+                if (rflag != 0) || (ty_kind(&mut c, rty) != 7) || (ty_mode(&mut c, rty) != 1) {
+                    return false;
+                }
+                // Ensure this holder carries no other live loan outside the chain.
+                for j in c.bonds.len() {
+                    bj := c.bonds[j];
+                    if (bj.holder == b.holder) && (loan_live(&mut c, bj.loan) != 0) {
+                        mut bj_ok := false;
+                        for ck in chain.len() {
+                            if chain[ck] == bj.loan {
+                                bj_ok = true;
+                                break;
+                            }
+                        }
+                        if !bj_ok {
+                            return false;
+                        }
+                    }
+                }
+                mut already := false;
+                for ui in consume_out.len() {
+                    if consume_out[ui] == rfound - 1 {
+                        already = true;
+                        break;
+                    }
+                }
+                if !already {
+                    consume_out.push(rfound - 1);
+                }
+            } else {
+                return false;
+            }
+        }
+    }
+    return true;
+}
 // The rest of an assignment once its target is known: `target` is the binding slot (through =
 // 0, `l` its local) or a field reference (through = 1, `fieldty` the field type); `path_start` is
 // the token the target's own place path begins at.
@@ -116110,9 +116677,14 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
             move_out(&mut c, val(v.t, v.ty));
         }
     }
-    descend := (through == 0) && (c.raw == 0) && (c.loop_end != 0) && (preparsed == 0)
+    mut descend_consume := []u64();
+    mut descend := (through == 0) && (c.raw == 0) && (c.loop_end != 0) && (preparsed == 0)
         && (ty_kind(&mut c, ty) == 7) && (ty_mode(&mut c, ty) == 1)
         && cursor_descent(&mut c, target, v, vstart, vend, loan_mark, bond_mark);
+    if !descend && (through == 0) && (c.raw == 0) && (c.loop_end != 0) && (preparsed == 0)
+        && (ty_kind(&mut c, ty) == 7) && (ty_mode(&mut c, ty) == 1) {
+        descend = cursor_pattern_descent(&mut c, target, v, vstart, vend, loan_mark, &mut descend_consume);
+    }
     if through == 0 {
         old := resource(&mut c, target);
         if old != 0 {
@@ -116213,6 +116785,9 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
             // The same abstract place now stands for another node: what was known of the old one ends.
             ownership::vec_len_clear(&mut c.check, target_of(&mut c, target));
             move_out(&mut c, val(v.t, v.ty));
+            for ci in descend_consume.len() {
+                release(&mut c, descend_consume[ci]);
+            }
             return;
         }
         transfer_bonds(&mut c, source, destination);

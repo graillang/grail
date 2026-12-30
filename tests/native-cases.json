@@ -37737,5 +37737,132 @@
       "native"
     ],
     "note": "[]u8 cross-field length predicate proves grid indexing in $no_panic"
+  },
+  {
+    "name": "review-copy-for-generic-copy-runs",
+    "source": "$copy struct P { a: u64, b: u64 }\n$copy enum E { A(u64), B }\n$copy struct RefWrap<a> { r: &a u64 }\nfn count_vec<T: Copy>(v: []T) -> u64 {\n    mut c := 0;\n    for x in v { _ := x; c += 1; }\n    return c + v.len();\n}\nfn count_arr<T: Copy>(a: [2]T) -> u64 {\n    mut c := 0;\n    for x in a { _ := x; c += 1; }\n    return c + a.len();\n}\nfn main() {\n    k: u64 = 7;\n    s1 := \"hi\";\n    r1 := count_vec([]u64[1, 2]);\n    r2 := count_vec([]u8[1, 2, 3]);\n    r3 := count_vec([]P[P { a: 1, b: 2 }]);\n    r4 := count_vec([]E[E::A(5), E::B]);\n    r5 := count_vec([](&u64)[&k, &k]);\n    r6 := count_vec([](&str)[s1]);\n    r7 := count_vec([]RefWrap[RefWrap { r: &k }]);\n    r8 := count_vec([][2]u64[[1, 2]]);\n    arr_u: [2]u64 = [1, 2];\n    arr_p: [2]P = [P { a: 1, b: 2 }, P { a: 3, b: 4 }];\n    arr_r: [2](&u64) = [&k, &k];\n    a1 := count_arr(arr_u);\n    a2 := count_arr(arr_p);\n    a3 := count_arr(arr_r);\n    println(f\"{r1} {r2} {r3} {r4} {r5} {r6} {r7} {r8} {a1} {a2} {a3}\");\n}\n",
+    "stdout": "4 6 2 4 4 2 2 2 4 4 4\n",
+    "note": "Unified Copy rule in `for x in v` leaves owned vectors and arrays usable for primitives, $copy structs/enums, shared borrows, and generic T: Copy."
+  },
+  {
+    "name": "review-copy-for-generic-unbounded-moves-reject",
+    "source": "fn n<T>(v: []T) -> u64 { mut c := 0; for x in v { c += 1; x.drop(); } c + v.len() }\nfn main() { println(f\"{n([]u64[1, 2])}\"); }\n",
+    "reject": true,
+    "diagnostic": "E0006",
+    "note": "Unbounded generic `[]T` without `Copy` still consumes `v` in `for x in v`."
+  },
+  {
+    "name": "review-copy-for-generic-borrow-escape-reject",
+    "source": "$copy struct RefWrap<a> { r: &a u64 }\nfn first_or<T: Copy>(v: []T, d: T) -> T { for x in v { return x; } return d; }\nfn main() {\n    mut k := 10;\n    v := []RefWrap[RefWrap { r: &k }];\n    r := first_or(v, RefWrap { r: &0 });\n    k = 20;\n    println(f\"{r.r.*}\");\n}\n",
+    "reject": true,
+    "diagnostic": "E0008",
+    "note": "Copying a borrow-carrying `T: Copy` element out of `for x in v` preserves borrow loans."
+  },
+  {
+    "name": "review-copy-match-ref-unified-runs",
+    "source": "$copy struct P { a: u64, b: u64 }\n$copy enum E { X(u64), Y(P) }\nfn get_opt<T: Copy>(x: &(T?), d: T) -> T { match x { Some(v) => v, None => d } }\nfn get_unbounded<T>(x: &(T?)) -> bool { match x { Some(v) => { r: &T = v; _ := r; true }, None => false } }\nfn main() {\n    opt_p: P? = Some(P { a: 10, b: 20 });\n    got_p := match &opt_p { Some(mut v) => { v.a = 99; v }, None => P { a: 0, b: 0 } };\n    orig_a := match &opt_p { Some(v) => v.a, None => 0 };\n    gen_p := get_opt(&opt_p, P { a: 0, b: 0 });\n    gen_u := get_opt(&Some(7u64), 0);\n    k: u64 = 42;\n    gen_r := get_opt(&Some(&k), &0);\n    e := E::Y(P { a: 3, b: 4 });\n    ea := match &e { .Y(v) if v.a == 3 => v.b, _ => 0 };\n    pair_opt: (P?, P?) = (Some(P { a: 5, b: 6 }), None);\n    or_a := match &pair_opt { (Some(v), _) | (_, Some(v)) => v.a, _ => 0 };\n    mut opt_m: P? = Some(P { a: 1, b: 2 });\n    match &mut opt_m { Some(v) => { v.a = 77; }, None => {} }\n    mutated_a := match &opt_m { Some(v) => v.a, None => 0 };\n    ub := get_unbounded(&Some(1u64));\n    println(f\"{got_p.a} {orig_a} {gen_p.b} {gen_u} {gen_r.*} {ea} {or_a} {mutated_a} {ub}\");\n}\n",
+    "stdout": "99 10 20 7 42 4 5 77 true\n",
+    "note": "Unified Copy rule in `match &x` copies primitives, $copy structs/enums, shared refs, and T: Copy by value while `match &mut` still borrows mutably and unbounded T borrows `&T`."
+  },
+  {
+    "name": "review-copy-match-ref-borrow-escape-reject",
+    "source": "fn get_opt<T: Copy>(x: &(T?), d: T) -> T { match x { Some(v) => v, None => d } }\nfn main() {\n    mut k := 10;\n    opt: (&u64)? = Some(&k);\n    r := get_opt(&opt, &0);\n    k = 20;\n    println(f\"{r.*}\");\n}\n",
+    "reject": true,
+    "diagnostic": "E0008",
+    "note": "Copying a `&u64` out of `match &opt` via `T: Copy` preserves the loan on `k`."
+  },
+  {
+    "name": "review-generic-box-deref-runs",
+    "source": "struct W<T> { v: T }\nfn get<T: Copy>(w: &W<T>) -> T { w.v }\nfn get_len<T>(w: &W<[]T>) -> u64 { w.v.len() }\nfn set_val<T>(w: &mut W<T>, x: T) { w.v = x; }\nfn slice_len<T>(s: &[T]) -> u64 { s.len() }\nfn same_pair<T: Copy>(a: &W<T>, b: &W<T>) -> (T, T) { (a.v, b.v) }\nfn id_ref<T>(x: &T) -> &T { x }\nfn main() {\n    b1 := Box::new(W { v: 3u64 });\n    b2 := Box::new(Box::new(W { v: 4u64 }));\n    mut bm := Box::new(W { v: 5u64 });\n    set_val(&mut bm, 9u64);\n    bvec := Box::new([]u64[10, 20, 30]);\n    barr := Box::new([1u64, 2]);\n    bwv := Box::new(W { v: []u64[1, 2, 3, 4] });\n    w_direct := W { v: 8u64 };\n    sp := same_pair(&w_direct, &b1);\n    keep_box: &Box<W<u64>> = id_ref(&b1);\n    println(f\"{get(&b1)} {get(&b2)} {get(&bm)} {slice_len(&bvec)} {slice_len(&barr)} {get_len(&bwv)} {sp.0} {sp.1} {keep_box.v}\");\n}\n",
+    "stdout": "3 4 9 3 2 4 8 3 3\n",
+    "note": "`&Box<W<T>>`, nested `&Box<Box<W<T>>>`, `&mut Box<W<T>>`, and `&Box<[]T>` auto-deref during generic type inference just like concrete calls, while `&T` keeps `T = Box<W>`."
+  },
+  {
+    "name": "review-generic-box-deref-shared-to-mut-reject",
+    "source": "struct W<T> { v: T }\nfn set_val<T>(w: &mut W<T>, x: T) { w.v = x; }\nfn main() { b := Box::new(W { v: 1u64 }); set_val(&b, 2); }\n",
+    "reject": true,
+    "diagnostic": "generic reference mode mismatch",
+    "note": "Shared `&Box<W<u64>>` cannot satisfy generic `&mut W<T>`."
+  },
+  {
+    "name": "review-generic-box-deref-wrong-type-reject",
+    "source": "struct W<T> { v: T }\nstruct Other<T> { v: T }\nfn get<T: Copy>(w: &W<T>) -> T { w.v }\nfn main() { b := Box::new(Other { v: 1u64 }); println(f\"{get(&b)}\"); }\n",
+    "reject": true,
+    "diagnostic": "generic nominal mismatch",
+    "note": "Non-matching `&Box<Other<u64>>` fails cleanly against `&W<T>`."
+  },
+  {
+    "name": "review-expected-type-containers-runs",
+    "source": "use sync::RwLock;\nuse rc::Rc;\nuse rc::Arc;\nstruct Holder {\n    m: Mutex<[]string>,\n    mp: Mutex<[string: u64]>,\n    mo: Mutex<u64?>,\n    a: Atomic<u8>,\n    ai: Atomic<i32>,\n    r: RwLock<[]u64>,\n    rc: Rc<[]u64>,\n    arc: Arc<[]u64>,\n}\nfn make_m() -> Mutex<[]string> { return Mutex::new([]); }\nfn make_opt_m() -> (Mutex<[]string>)? { return Mutex::new([]); }\nfn make_opt_rw() -> (RwLock<[]u64>)? { return RwLock::new([]); }\nfn take_m(m: Mutex<[]u64>) -> u64 { m.lock(|v| v.len()) }\nfn main() {\n    h := Holder {\n        m: Mutex::new([]),\n        mp: Mutex::new([:]),\n        mo: Mutex::new(None),\n        a: Atomic::new(7),\n        ai: Atomic::new(-3),\n        r: RwLock::new([]),\n        rc: Rc::new([]),\n        arc: Arc::new([]),\n    };\n    m2 := make_m();\n    om := make_opt_m();\n    orw := make_opt_rw();\n    tm := take_m(Mutex::new([]));\n    mb: Mutex<Box<[]u64>> = Mutex::new(Box::new([]));\n    println(f\"{h.m.lock(|v| v.len())} {h.mp.lock(|v| v.len())} {h.a.load()} {h.ai.load()} {h.r.read(|v| v.len())} {h.rc.get().len()} {h.arc.get().len()} {m2.lock(|v| v.len())} {om.is_some()} {orw.is_some()} {tm} {mb.lock(|v| v.len())}\");\n}\n",
+    "stdout": "0 0 7 -3 0 0 0 0 true true 0 0\n",
+    "note": "Expected types propagate into Mutex::new, Atomic::new, RwLock::new, Rc::new, and Arc::new including struct fields, returns, arguments, and option wrappers."
+  },
+  {
+    "name": "review-list-cursor-descent-runs",
+    "source": "struct Node { v: u64, next: (Box<Node>)? }\nfn append(head: &mut ((Box<Node>)?), v: u64) {\n    mut cur := head;\n    while Some(n) := cur { cur = &mut n.next; }\n    cur.* = Some(Box::new(Node { v, next: None }));\n}\nfn set_first_ge(head: &mut ((Box<Node>)?), target: u64, repl: u64) {\n    mut cur := head;\n    while Some(n) := cur {\n        if n.v >= target { n.v = repl; break; }\n        cur = &mut n.next;\n    }\n}\nfn append_match_loop(head: &mut ((Box<Node>)?), v: u64) {\n    mut cur := head;\n    loop {\n        match cur { Some(n) => { cur = &mut n.next; }, None => { break; } }\n    }\n    cur.* = Some(Box::new(Node { v, next: None }));\n}\nfn sum_list(head: &((Box<Node>)?)) -> u64 {\n    mut s := 0;\n    mut cur := head;\n    while Some(n) := cur { s += n.v; cur = &n.next; }\n    return s;\n}\nfn main() {\n    mut h: (Box<Node>)? = None;\n    append(&mut h, 1);\n    append(&mut h, 2);\n    append_match_loop(&mut h, 3);\n    append(&mut h, 4);\n    set_first_ge(&mut h, 2, 20);\n    {\n        mut cur := &mut h;\n        while Some(n) := cur { cur = &mut n.next; }\n        cur.* = Some(Box::new(Node { v: 5, next: None }));\n    }\n    println(f\"{sum_list(&h)}\");\n}\n",
+    "stdout": "33\n",
+    "note": "Linked-list mutable cursor descent (`while Some(n) := cur { cur = &mut n.next; }`, search-mutate-break, `loop { match cur ... }`, and local `&mut h` with NLL)."
+  },
+  {
+    "name": "review-list-cursor-use-after-step-reject",
+    "source": "struct Node { v: u64, next: (Box<Node>)? }\nfn bad(head: &mut ((Box<Node>)?)) {\n    mut cur := head;\n    while Some(n) := cur { cur = &mut n.next; println(f\"{n.v}\"); }\n}\nfn main() { mut h: (Box<Node>)? = None; bad(&mut h); }\n",
+    "reject": true,
+    "diagnostic": "E0008",
+    "note": "Using pattern binding `n` after `cur = &mut n.next` is rejected."
+  },
+  {
+    "name": "review-list-cursor-saved-mut-field-reject",
+    "source": "struct Node { v: u64, next: (Box<Node>)? }\nfn bad(head: &mut ((Box<Node>)?)) {\n    mut cur := head;\n    while Some(n) := cur { r := &mut n.v; cur = &mut n.next; r.* = 99; }\n}\nfn main() { mut h: (Box<Node>)? = None; bad(&mut h); }\n",
+    "reject": true,
+    "diagnostic": "E0008",
+    "note": "Saving `&mut n.v` before stepping `cur = &mut n.next` is rejected."
+  },
+  {
+    "name": "review-list-cursor-saved-shared-field-reject",
+    "source": "struct Node { v: u64, next: (Box<Node>)? }\nfn bad(head: &mut ((Box<Node>)?)) {\n    mut cur := head;\n    while Some(n) := cur { r := &n.v; cur = &mut n.next; println(f\"{r.*}\"); }\n}\nfn main() { mut h: (Box<Node>)? = None; bad(&mut h); }\n",
+    "reject": true,
+    "diagnostic": "E0008",
+    "note": "Saving shared `&n.v` before stepping `cur = &mut n.next` is rejected."
+  },
+  {
+    "name": "review-list-cursor-cond-use-n-reject",
+    "source": "struct Node { v: u64, next: (Box<Node>)? }\nfn bad(head: &mut ((Box<Node>)?)) {\n    mut cur := head;\n    while Some(n) := cur { if n.v == 1 { cur = &mut n.next; } println(f\"{n.v}\"); }\n}\nfn main() { mut h: (Box<Node>)? = None; bad(&mut h); }\n",
+    "reject": true,
+    "diagnostic": "E0008",
+    "note": "Conditionally stepping `cur = &mut n.next` then reading `n` after merge is rejected."
+  },
+  {
+    "name": "review-list-cursor-defer-uses-n-reject",
+    "source": "struct Node { v: u64, next: (Box<Node>)? }\nfn bad(head: &mut ((Box<Node>)?)) {\n    mut cur := head;\n    while Some(n) := cur { defer { println(f\"{n.v}\"); } cur = &mut n.next; }\n}\nfn main() { mut h: (Box<Node>)? = None; bad(&mut h); }\n",
+    "reject": true,
+    "diagnostic": "E0008",
+    "note": "A loop-local `defer` reading `n` prevents cursor descent."
+  },
+  {
+    "name": "review-list-cursor-nested-loop-outer-n-reject",
+    "source": "struct Node { v: u64, next: (Box<Node>)? }\nfn bad(head: &mut ((Box<Node>)?)) {\n    mut cur := head;\n    while Some(n) := cur { mut k := 0; while k < 2 { cur = &mut n.next; k += 1; } }\n}\nfn main() { mut h: (Box<Node>)? = None; bad(&mut h); }\n",
+    "reject": true,
+    "diagnostic": "E0008",
+    "note": "Stepping `cur` through an outer-loop binding `n` inside an inner loop is rejected."
+  },
+  {
+    "name": "review-list-cursor-node-borrow-reject",
+    "source": "struct Node<a> { r: &a mut u64, next: (Box<Node<a>>)? }\nfn bad<a>(head: &mut ((Box<Node<a>>)?)) {\n    mut cur := head;\n    while Some(n) := cur { cur = &mut n.next; }\n    _ := cur;\n}\nfn main() { mut x := 1; mut h: (Box<Node>)? = Some(Box::new(Node { r: &mut x, next: None })); bad(&mut h); }\n",
+    "reject": true,
+    "diagnostic": "E0008",
+    "note": "Cursor descent refuses node types containing borrows."
+  },
+  {
+    "name": "review-list-cursor-unrelated-list-reject",
+    "source": "struct Node { v: u64, next: (Box<Node>)? }\nfn bad(head: &mut ((Box<Node>)?), other: &mut ((Box<Node>)?)) {\n    mut cur := head;\n    while Some(n) := other { cur = &mut n.next; }\n    cur.* = None;\n}\nfn main() { mut a: (Box<Node>)? = None; mut b: (Box<Node>)? = None; bad(&mut a, &mut b); }\n",
+    "reject": true,
+    "diagnostic": "E0008",
+    "note": "Assigning `&mut n.next` from an unrelated list is rejected."
+  },
+  {
+    "name": "review-opt-ref-and-vec-ref-print-runs",
+    "source": "fn main() {\n    v := []u64[1];\n    rv := [](&u64)[&1, &2];\n    println(f\"{v.first()} {rv}\");\n    println(f\"{v.first()}\");\n    println(f\"{rv}\");\n}\n",
+    "stdout": "Some(1) [1, 2]\nSome(1)\n[1, 2]\n",
+    "note": "Formatting and printing `(&T)?` (such as `v.first()`) and `[](&u64)` dereferences reference elements cleanly."
   }
 ]
