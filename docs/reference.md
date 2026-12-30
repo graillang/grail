@@ -466,7 +466,7 @@ From highest precedence to lowest (verified against `fn prec` in `compiler/nativ
 | Level | Operators | Associativity / Notes |
 |---|---|---|
 | Postfix | `f(..)`, `x.m(..)`, `x.f`, `x[i]`, `x.*`, `?` | Left-to-right. Record update uses struct literal syntax `T { f: v, ..base }` (copies unmodified fields from `base`; does not apply defaults). |
-| Unary prefix | `!`, `~`, `-`, `&`, `&mut` | `!` is logical NOT (`bool` only); `~` is bitwise complement (integers / `ops::Not`); heap boxing uses `Box::new(v)` rather than a prefix operator. |
+| Unary prefix | `!`, `~`, `-`, `&`, `&mut` | `!` is logical NOT (`bool` only); `~` is bitwise complement (integers / `ops::Not`); postfix `.method()` binds tighter than unary `-` uniformly (`-5i64.abs()`, `-5.0.abs()`, and `-x.abs()` all parse as `-(...abs())`, while `-128.i8()` / `-1.wrap_u8()` convert the negative unsuffixed literal); heap boxing uses `Box::new(v)` rather than a prefix operator. |
 | 9 | `*`, `/`, `%` | Left-to-right. |
 | 8 | `+`, `-` | Left-to-right. |
 | 7 | `<<`, `>>` | Left-to-right. |

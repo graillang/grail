@@ -49701,9 +49701,11 @@ fn ct_operand(c: &mut C) -> CVal {
         return ct_val(a ^ mask, vty);
     }
     if eat(&mut c, "-") {
-        // `-128i8`: suffixed negative literal checked at its exact signed width.
+        // `-128i8`: suffixed negative literal checked at its exact signed width (unless followed by `.`,
+        // where postfix method calls bind tighter than unary minus: `-5i64.abs()` is `-(5i64.abs())`).
         if (kind(&mut c) == 2) && (kind_at(&mut c, c.pos + 1) == 1)
-            && (c.pos + 1 < c.toks.len()) && (c.toks[c.pos].end == c.toks[c.pos + 1].start) {
+            && (c.pos + 1 < c.toks.len()) && (c.toks[c.pos].end == c.toks[c.pos + 1].start)
+            && ((kind_at(&mut c, c.pos + 2) != 46) || (kind_at(&mut c, c.pos + 3) == 46)) {
             suffix := tok_text(&mut c, c.pos + 1);
             named := int_name(suffix);
             if named != 0 {
@@ -83362,9 +83364,6 @@ fn adopt_value(c: &mut C, initial: Val, start: u64, end: u64, expected: u64) -> 
         }
     }
     v = hint_use(&mut c, v, start, end, expected);
-    if (expected == 0) && is_default_i64(&mut c, v.ty) {
-        return widen_to_u64(&mut c, v);
-    }
     if (c.none_start == start) && (c.none_end == end) && is_option_storage(&mut c, expected) {
         tag := imm(&mut c, none_tag(&mut c, expected));
         payload := imm(&mut c, 0);
@@ -83714,27 +83713,6 @@ fn is_default_i64(c: &mut C, ty: u64) -> bool {
     return (ty_kind(&mut c, ty) == 18)
         && (ty_arg(&mut c, ty) == 64)
         && (ty_mode(&mut c, ty) == 1);
-}
-fn widen_to_u64(c: &mut C, v: Val) -> Val {
-    if !is_default_i64(&mut c, v.ty) {
-        return v;
-    }
-    held := move_value(&mut c, v);
-    slot := held.t;
-    c.mir_cov += 1;
-    get(&mut c, slot, "%rax");
-    o(&mut c, "shrq $63,%rax\ntestq %rax,%rax\n");
-    ok := label(&mut c);
-    jump(&mut c, "jz", ok);
-    site_kind(&mut c, 3);
-    checked_abort(&mut c);
-    lname(&mut c, ok);
-    o(&mut c, ":\n");
-    c.mir_cov -= 1;
-    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-        mir_bridge::emit_checked_nonneg_i64(&mut c.mb, slot, 0);
-    }
-    return val(slot, 0);
 }
 // Compute a checked add/sub (or narrow multiply) into %rax and branch to `ok` if it fits.
 // Scalar arithmetic traps on fallthrough; atomic arithmetic must return None before any store.
@@ -100501,7 +100479,7 @@ fn primary_operand_slow(c: &mut C, expected: u64, k: u64) -> Val {
             nend := num_tok.end;
             suffix_tok := &c.toks[start + 2];
             sstart := suffix_tok.start;
-            if (kind_at(&mut c, start + 2) == 1) && (sstart == nend) {
+            if (kind_at(&mut c, start + 2) == 1) && (sstart == nend) && ((kind_at(&mut c, start + 3) != 46) || (kind_at(&mut c, start + 4) == 46)) {
                 suffix := tok_text(&mut c, start + 2);
                 named := int_name(suffix);
                 if named != 0 {
