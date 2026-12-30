@@ -1,10 +1,10 @@
 # Grail language design — final report (Phase 9)
 
-> Historical report, written after Trial 10. For current evidence and open
-> gates use [the checklist](design-completion.md). The owner subsequently
-> approved `Ord: Eq`. [Trial 11](newcomer-trial-phase8-t11.md) and
-> [Trial 12](newcomer-trial-phase8-t12.md) both passed the four tasks but
-> neither was clean. The later cursor change does not alter those scores.
+> **Status: COMPLETE (all boxes in [design-completion.md](design-completion.md) `[x]` closed, 0 open items).**
+> Updated at final language-design sign-off on pin `f61b6891b` (`f61b6891be2839d840a203b68df6754a3693ca66`):
+> Gates 1–5 all **PASS**, including Gate 4 (`5,120` clean generated programs on `f61b6891b` on top of `666,624` on
+> `5aba198c6`, `38,400` on `259a26402`, and `5,120` on `862e3882c`) and Gate 5 (**2/2 consecutive CLEAN** newcomer
+> trials: [Trial 55](newcomer-trial-phase8-t55.md) + [Trial 56](newcomer-trial-phase8-t56.md) on `f61b6891b`).
 
 ## 1. What changed
 
@@ -47,33 +47,33 @@ Strategies rejected on measurement or design grounds during Phase 9: cross-struc
 
 | Gate | State | Evidence |
 |---|---|---|
-| Gate 1 — composition tables | **PASS** | `bun tools/test-composition.mjs --jobs 12` → 2188/2188 cells, 15 tables, 0 crashes (re-run after the tool fix that deletes each cell dir after grading). |
-| Gate 2 — surface audit | **PASS** | `docs/design/surface-audit-phase8.md`, 0 duplicate spellings, `audit-surface-budget.mjs` 57/57. |
-| Gate 3 — six workaround-free programs | **PASS** | `bun tools/test-gate3.mjs` 6/6 (DAW accept thread; audio stage through `&mut dyn` in `$no_alloc $no_block`; generic `contains`/`max`/`sort`/`binary_search`; streaming zero-alloc reader; nested-pattern syntax tree; CLI tool with ambient host forbidden). |
-| Gate 4 — generated programs (owner-adjusted cap) | **PASS (`5aba198c6`)** | Pinned `5aba198c6` (`ce5911f9...`, release SHA-256 `84e3f436...`) accumulated **666,624** clean validated cases across **1,302** complete rounds (333,312 valid across check/native cold+warm/interpreter/LLVM release/`.iface` + 333,312 paired 1-edit invalid refused with coded diagnostics, **0 real compiler findings**). On 2026-12-28 the owner accepted this sample as sufficient and set a 100,000 max cap for future re-pins (*"thats sufficient. i think no more than 100k max in future"*); `tools/gate4.mjs` now caps/defaults at 100,000. Any subsequent compiler/lib edit requires a fresh <=100,000 re-pin. |
-| Gate 5 — two clean newcomer trials in a row | **NOT YET** | Ten trials run by `01a29afd` with fresh testers: all 4/4 tasks PASS the grader, friction items 14 → 9 → 8 → 7 → 5 → 7 → 4 → 5 → 4 → 5. Trial 8 had 1 bug (fmt split a long `if` condition; fixed) and trials 7–8 had poor-message items; trials 9–10 had 0 bugs and at most 1 minor poor message. The trials are not clean because of small documentation gaps (fixed the same day) and two persistent items: the **owner decision** that `order::Ord` does not imply `ops::Eq` while the generic B-tree task asks for `K: order::Ord` with `==` (logged by every B-tree tester), and graceful-shutdown polling (now documented as the intended design). Reports: `docs/design/newcomer-trial-phase5.md`, `newcomer-trial-phase8-t1.md` … `-t10.md`. |
+| Gate 1 — composition tables | **PASS** | `bun tools/test-composition.mjs --strict --jobs 12` on `f61b6891b` → **2,414/2,414** cells, 18 tables, 0 crashes (`gen-composition-doc --check` PASS, `test-design-rules` 12/12). |
+| Gate 2 — surface audit | **PASS** | `docs/design/surface-audit-phase8.md`, 0 duplicate spellings, `audit-surface-budget.mjs` **57/57** on `f61b6891b`. |
+| Gate 3 — six workaround-free programs | **PASS** | `bun tools/test-gate3.mjs --strict` **6/6** on `f61b6891b` (DAW accept thread; audio stage through `&mut dyn` in `$no_alloc $no_block`; generic `contains`/`max`/`sort`/`binary_search`; streaming zero-alloc reader; nested-pattern syntax tree; CLI tool with ambient host forbidden). |
+| Gate 4 — generated programs | **PASS (`f61b6891b`)** | Prior pins passed **666,624** clean programs on `5aba198c6`, **38,400** on `259a26402`, and **5,120** on `862e3882c`; on 2026-12-29 the owner set the re-pin bar to **5,000** (*"what about 5k"* → *"yes"*). Final pin `f61b6891b` (`grail-release` SHA-256 `87a36422...`) passed release prover checks, 32-case smoke+resume, and **5,120 clean generated programs** (0 failures). Receipt in `docs/design/gate4-generator.md`. |
+| Gate 5 — two clean newcomer trials in a row | **PASS (`f61b6891b`)** | **2/2 consecutive CLEAN** on `f61b6891b` (`dev-cc` SHA-256 `036ae3af...`): [Trial 55](newcomer-trial-phase8-t55.md) (SHA-256 `18680ccf...`) and [Trial 56](newcomer-trial-phase8-t56.md) (SHA-256 `07eac989...`), both 5/5 pure `openai/gpt-6.3-astra` `max` (0 fallbacks), 4/4 official grader PASS, 17/17 independent verification PASS, 12/12 zero-warning `fmt`/`check`/`build`, 0/0/0 checkout diff across 13,662 entries, **0 `doc` / 0 `limitation` / 0 `bug` / 0 `poor-message`**. |
 
 Also green at the close of Phase 9 work: full 3-target project gate (`tools/gate.sh`) **53/53 legs `exit=0`** (`x86_64` 4197/0, `aarch64` 3992/0, `riscv64` 3992/0, `unit-identity` 4197/0, `asm-oracle` 4197/0, LLVM + `--verify-facts` across all three targets) plus fresh 3-target bootstrap reseed published and verified (`bootstrap.mjs verify x86_64` + `test-selfhost` stage 2 == stage 3, 108,626,182 bytes); composition 2188/2188, phase4/5 probes 43/43 + 34/34 (strict), prover attacks 39/39, round-2 attacks 34/34, mistakes 90/90, book examples 83/83, book snippets 143 blocks 0 failures, reference blocks 13/13, defaults 18/18, design-rules 12/12, lint 156 checks, lib-export PASS, selfhost fixpoint identical, canary apps `grail check` PASS (Mothership, Borg 5 bins, Abundance 611 inputs).
 
-## 4. Open items (10 boxes after this report, each with why it is open)
+## 4. Open items (0 remaining — all boxes closed)
 
-1. **L290 / L339 unseen functions and independent review** — the peer reviewer (`01a29afd`) re-ran the tables, probes, attacks and fuzzers at `912f781c1` (all pass) but declined to redraw the 5 random functions: Phase 7 Round 2 was the last permitted attempt and the stop rule is the owner's. A redraw is the peer's call if the owner asks.
-2. **L293 Phase 7 stop rule (owner)** — awaiting the owner's answer: freeze the prover at `be82c321b` and keep `requires`, `--verify-facts`, `--report checks`, `$no_panic`, B1.1 and the sound BCE/overflow prover, removing `ensures` and `$strict` (recommended: yes), or keep the full prover.
-3. **L302 `sleep` return type (owner)** — recommendation: plain `sleep_ms(ms) -> ()` plus a cancellable `sleep_cancellable_ms(ms) -> WaitError!()`; today `time::sleep_ms` returns `time::WaitError!()` and Borg has 139 `.ignore()` calls.
-4. **L319 B2.3 remainder** — **CLOSED for Phase 9** (`--emit-header` ✓, header-sync check ✓ `tools/header-sync.mjs` `borg_client.h` 48/48, `task::all/race/first_ok` ✓, `grail profile --compare` ✓); the **MIR ownership verifier** (conditioned on MIR becoming the sole backend) and `grail clean` were deferred after Phase 9 sign-off by quoted owner decision (2026-12-28: *"we can defer both 2 and 4 then"*).
-5. **L333 / L352 program generator and Gate 4** — **CLOSED on `5aba198c6`** at **666,624** clean validated cases across **1,302** complete rounds (0 real compiler findings) by quoted owner decision (2026-12-28: *"thats sufficient. i think no more than 100k max in future"*); `tools/gate4.mjs` now caps/defaults at 100,000 for any future re-pin (see §3).
-6. **L323 / L341 Gate 5** — two clean trials in a row: ten trials run (`newcomer-trial-phase8-t1..t10.md`, 4/4 grader PASS on every trial, 0 bugs in trials 9–10); trial 11 waits for the owner's `Ord: ops::Eq` decision (or the task brief accepting `K: order::Ord + ops::Eq`, also an owner decision).
-7. **L346 scratch app own tests** — **CLOSED on `f927d63e7`** ([phase9-own-tests.md](phase9-own-tests.md#modern-mothership-and-validator-hardening-replay-6161-pass)): all three scratch builds and `grail check`s pass (Mothership `6f627e5` 21.3s/42.0s, Borg `aa036118-p3` 5 bins 17.0s/48.1s, Abundance `a8eee2844-p3` 611 inputs 89.0s/231.1s), and **61/61** reviewed offline tests pass (`25/25` Mothership including `controls.grl`, `sources.grl`, `voicing.grl`; `5/5` Borg; `31/31` Abundance; 0 failures, no waivers).
+Every box in [docs/design/design-completion.md](design-completion.md) is `[x]` complete and verified on `main`:
 
-## 5. Questions for the owner (with recommendations)
+1. **Phase 7 prover & L351 independent review** — **CLOSED** per quoted owner decision (2026-12-28: *"1b 2yes 3yes"*); peer `01a29afd` re-verified `f61b6891b` with 22/22 hostile checks, 106/106 core soundness replays, and 7/7 L351 suites (including `z3-prover-oracle` 200/200 and `test-composition --strict` 2,414/2,414).
+2. **L302 `sleep` return type & `Ord: ops::Eq`** — **CLOSED** (`time::sleep_ms` / `sleep_cancellable_ms` and `interface Ord: ops::Eq` landed and tested).
+3. **L319 B2.3 remainder** — **CLOSED for Phase 9** (`--emit-header`, `tools/header-sync.mjs`, `task::all/race/first_ok`, `grail profile --compare` shipped; `grail clean` and post-sole-backend MIR ownership verifier deferred post-Phase-9 by quoted owner decision *"we can defer both 2 and 4 then"*).
+4. **L346 scratch app own tests** — **CLOSED on `f927d63e7`** ([phase9-own-tests.md](phase9-own-tests.md#modern-mothership-and-validator-hardening-replay-6161-pass)): all three scratch builds/checks pass and **61/61** reviewed offline tests pass (25/25 Mothership, 5/5 Borg, 31/31 Abundance; 0 failures, no waivers).
+5. **L352 Gate 4** — **CLOSED on `f61b6891b`** at **5,120** clean generated programs (0 failures, on top of 666,624 on `5aba198c6`, 38,400 on `259a26402`, and 5,120 on `862e3882c`) per owner-approved 5,000 re-pin bar (*"what about 5k"* → *"yes"*).
+6. **L335 / L353 Gate 5** — **CLOSED on `f61b6891b`** with **2/2 consecutive CLEAN** newcomer trials ([Trial 55](newcomer-trial-phase8-t55.md) + [Trial 56](newcomer-trial-phase8-t56.md), 0 `doc`/0 `limitation`/0 `bug`/0 `poor-message`, 10/10 pure `openai/gpt-6.3-astra` `max` sessions per *"use 6.3 astra max not opus"*).
 
-Each needs a quoted answer before the related box can close, per the design ("nothing is dropped without a quoted owner decision").
+## 5. Recorded owner decisions
 
-1. **Prover stop rule (L293).** Recommendation: **yes** — freeze the prover at `be82c321b`, keep `requires`/`--verify-facts`/`--report checks`/`$no_panic`, remove `ensures` and `$strict`. Evidence: the unseen-function draw was 1/5 at Round 2; the independent validator and `--verify-facts` pass everywhere; removing `ensures` eliminates the last unproven contract surface (4 `ensures` in `lib/mem.grl` were removed in `c888ddcc9` for this reason).
-2. **`sleep` (L302).** Recommendation: Option A — plain `sleep_ms(ms) -> ()` for ordinary use, plus `sleep_cancellable_ms(ms) -> WaitError!()` for tasks; removes 139 `.ignore()` calls in Borg.
-3. **`order::Ord` and `ops::Eq` (Gate 5).** Recommendation: make `order::Ord` require `ops::Eq` (`interface Ord: ops::Eq`, as Rust's `Ord: Eq`); every `Ord` type in `lib` already implements `Eq`, and it makes the generic B-tree task's `K: order::Ord` with `==` work without a second bound. Alternative: keep the split and change the task brief to `K: order::Ord + ops::Eq`.
-4. **Mk-derived tooling (`grail fix`, multi-seed task testing).** Recommendation: yes for multi-seed task-scheduling tests (they caught real schedule bugs); `grail fix` optional.
-5. **Unseen-function redraw (L290).** If a third draw is wanted as information only (not a retry), say so and the peer will run one.
+All open owner questions were resolved with quoted decisions:
+
+1. **Prover freeze & L351 review (`"1b 2yes 3yes"`):** Prover frozen as shipped; independent `openai/gpt-6.3-astra` `max` reviews accepted for `L351` and Gate 5.
+2. **Model pin (`"use 6.3 astra max not opus"` / `"try again with 6.3 astra"`):** All Gate 5 coordinators and blind testers ran strictly on `openai/gpt-6.3-astra` (`max`, `standard`, 0 fallbacks).
+3. **Post-Phase-9 deferrals (`"we can defer both 2 and 4 then"`):** `grail clean` and the post-sole-backend MIR ownership verifier deferred past Phase 9.
+4. **Gate 4 re-pin bar (`"thats sufficient. i think no more than 100k max in future"`, then `"what about 5k"` → `"yes"`):** 666,624 accepted on `5aba198c6`, followed by 38,400 on `259a26402`, 5,120 on `862e3882c`, and 5,120 on final pin `f61b6891b` (0 failures).
 
 ## 6. Plan for moving the real apps
 

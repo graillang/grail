@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Phase 9 Gate 5 (`L335` / `L353`) CLOSED — 2/2 consecutive CLEAN newcomer trials on `f61b6891b` (`docs/design/newcomer-trial-phase8-t56.md`, `docs/design/design-completion.md`, `docs/design/final-report.md`):**
+  - **Trial 56 CLEAN (2/2 consecutive on `f61b6891b`):** Pure `openai/gpt-6.3-astra` `max` (5/5 sessions, 0 fallbacks), 4/4 official grader PASS, 4/4 independent verification (17/17 tests) PASS, 12/12 zero-warning `fmt`/`check`/`build`, 10/10 negative compiler diagnostics PASS, 0/0/0 checkout diff across 13,662 entries, **0 `doc` / 0 `limitation` / 0 `bug` / 0 `poor-message`** (verbatim archive SHA-256 `07eac989643a9fab46b2e9a0cf0fb08c38735d320cc5f02049c05d72407d9425`).
+  - **All Phase 0–9 language-design checklist boxes closed (0 unchecked boxes remaining in `docs/design/design-completion.md`)** and `docs/design/final-report.md` reconciled to final sign-off.
+
 - **Gate 5 Trial 55 CLEAN (1/2 consecutive on `f61b6891b`) verbatim archive (`docs/design/newcomer-trial-phase8-t55.md`) & Gate 4 (`L352`) CLOSED on `f61b6891b`:**
   - **Trial 55 CLEAN (1/2):** Pure `openai/gpt-6.3-astra` `max` (5/5 sessions, 0 fallbacks), 4/4 official grader PASS, 4/4 independent verification (17/17 tests) PASS, 12/12 zero-warning `fmt`/`check`/`build`, 0/0/0 checkout diff across 13,662 entries, **0 `doc` / 0 `limitation` / 0 `bug` / 0 `poor-message`** (SHA-256 `18680ccf4b21bbc5b58b9fe0bb9bf61e357a616c6b5d6c55ff9159a81fa05b17`).
   - **Gate 4 (`L352`) CLOSED on `f61b6891b`:** 5,120 clean generated programs with 0 failures (`grail-release` SHA-256 `87a3642271689e33ef25e2d794f362ceeceeecfc4ede8c50374c8c2ceea9af53`, release prover checks + 32-case smoke+resume PASS), exceeding the owner-approved 5,000 re-pin bar (on top of 666,624 on `5aba198c6`, 38,400 on `259a26402`, and 5,120 on `862e3882c`).
