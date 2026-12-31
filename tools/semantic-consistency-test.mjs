@@ -133,8 +133,8 @@ fn from_u8(x: u8) -> i64 { x.i64() }
 fn from_i8(x: i8) -> i64 { x.i64() }
 fn id_i8(x: i8) -> i8 { x }
 fn main() {
-    a: u8!u64 = 9.u8();
-    b: i8!u64 = -5.i8();
+    a: u8!u64 = Err(9.u8());
+    b: i8!u64 = Err(-5.i8());
     println(f"{map_narrow_err(a, from_u8)}");
     println(f"{map_narrow_err(b, from_i8)}");
     println(f"{id_i8(-128i8) % id_i8(-1i8)}");

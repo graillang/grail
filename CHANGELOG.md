@@ -10,6 +10,7 @@
   - `v.get(a..b)` and `v.get_mut(a..b)` accept every element type, not only bytes.
   - `$no_panic` accepts `v[a..b]`, `v[a..]`, `v[..b]` and `split_at_mut` where the bounds are proved, and `v.get(a..b)` always. A proved slice has no runtime check; each bound is confirmed by the independent validator (`validate::terms_ok`, `validate::bound_le_ok`), and `--verify-facts` keeps the check. An unproved slice names the condition to add.
   - `iter()` over a vector or slice, with `rev`, `skip`, `map`, `filter`, `zip`, `fold`, `any`, `count`, `windows` and `chunks`, can run in `$no_panic` code. `iter_mut()` still cannot; loop over the `&mut` slice instead.
+  - A `pub fn` whose type has a computed array length (`[A + B]T`) can be used from another module; reading its compiled interface failed with "carries a type of an unknown kind".
   - Added 57 cases (`rf-*`) to `tests/native-cases.json` and 14 forged-proof attacks (`atk_rf_slice_*`).
 
 - **Memory-safety fix, stored borrows, lifetime outlives, & composition regularity (Review `01a2c8cb` fixes):**
