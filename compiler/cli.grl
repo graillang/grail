@@ -1650,6 +1650,9 @@ fn compile_mode(
     release := if (release_legacy != 0) || (mir_llvm_flag != 0) { 1 } else { 0 };
     quiet_flag := ((flags / 16777216) % 2 != 0) || progress_quiet();
     verbose_flag := ((flags / 33554432) % 2 != 0) || progress_verbose();
+    deny_warnings_flag := ((flags / 134217728) % 2 != 0) || eq(host::env("GRAIL_DENY_WARNINGS"), "1");
+    show_warnings_flag := ((flags / 137438953472) % 2 != 0) || eq(host::env("GRAIL_WARNINGS"), "1");
+    collapse_lints := (check_only == 0) && !show_warnings_flag && !deny_warnings_flag;
     lib_shared := (flags / 1048576) % 2;
     lib_static := (flags / 2097152) % 2;
     lto_off := (flags / 4194304) % 2 != 0;
@@ -1935,7 +1938,7 @@ fn compile_mode(
         // shortcut instead.
         if (verify == 0) && (check_only == 0) {
             fresh_progress := !quiet_flag && (diag.len() == 0) && ((store.quiet == 0) || verbose_flag);
-            if cache_up_to_date(&mut store, program, output, fresh_progress, build_start, verbose_flag) == 1 {
+            if cache_up_to_date(&mut store, program, output, fresh_progress, build_start, verbose_flag, collapse_lints) == 1 {
                 return 0;
             }
         }
@@ -2021,7 +2024,8 @@ fn compile_mode(
                     progress_mode,
                     lib_kind,
                     lto_off,
-                    fast_check_key
+                    fast_check_key,
+                    collapse_lints
                 );
                 if (built == 79) && (need_to.len() != 0) {
                     discovery_file(&mut store, retry_key, &need_from, &need_to);
@@ -2144,7 +2148,11 @@ fn compile_mode(
             }
         }
     }
-    if host::command(run) != 0 {
+    mut single_stderr := []u8();
+    if run_capture_stderr(run, &mut single_stderr) != 0 {
+        if single_stderr.len() != 0 {
+            host::write_fd(2, filter_error_output(single_stderr));
+        }
         return 1;
     }
     if check_only != 0 {
@@ -2153,11 +2161,12 @@ fn compile_mode(
         } else {
             host::remove(asm, 0);
         }
+        emit_deferred_warnings(single_stderr, false);
         return 0;
     }
     if split != 0 {
         if cache != 0 {
-            return cache_split(
+            rc := cache_split(
                 &mut store,
                 &id,
                 dirname(entry),
@@ -2167,14 +2176,22 @@ fn compile_mode(
                 &assemble,
                 program
             );
+            if rc == 0 {
+                emit_deferred_warnings(single_stderr, collapse_lints);
+            }
+            return rc;
         }
-        return build_split(
+        rc := build_split(
             dirname(entry),
             output,
             target,
             emulation,
             &assemble
         );
+        if rc == 0 {
+            emit_deferred_warnings(single_stderr, collapse_lints);
+        }
+        return rc;
     }
     optimise := release_optimise(&assemble, asm, object, emulation, lib_kind != 0, lto_off, cache == 0);
     assemble.push(copy(asm));
@@ -2220,7 +2237,11 @@ fn compile_mode(
         // A Windows x86-64 development build carries CodeView line tables unless told not to
         // (`--no-debug-info`), and /debug is what turns them into the PDB beside the image.
         lines := (release == 0) && ((flags / 131072) % 2 == 0) && eq(target, "windows-x86_64");
-        return windows_link(asm, output, object, entry, debug | lines.u64(), eq(target, "windows-aarch64"), release);
+        rc := windows_link(asm, output, object, entry, debug | lines.u64(), eq(target, "windows-aarch64"), release);
+        if rc == 0 {
+            emit_deferred_warnings(single_stderr, collapse_lints);
+        }
+        return rc;
     }
     if is_ios(target) {
         host::remove(output, 0);
@@ -2235,6 +2256,7 @@ fn compile_mode(
             say("grail: archiving --staticlib failed (needs llvm-ar)");
             return 1;
         }
+        emit_deferred_warnings(single_stderr, collapse_lints);
         return 0;
     }
     if macho != 0 {
@@ -2315,6 +2337,7 @@ fn compile_mode(
             say("grail: macOS SDK link failed");
             return 1;
         }
+        emit_deferred_warnings(single_stderr, collapse_lints);
         return 0;
     }
     inputs := link_inputs(asm, dirname(entry));
@@ -2335,6 +2358,7 @@ fn compile_mode(
         }
         progress_build_finished(&mut link_prog, output, total_ms, 0, 1, false);
     }
+    emit_deferred_warnings(single_stderr, collapse_lints);
     return 0;
 }
 // A --split build: the compiler already wrote one assembly file per module and the manifest that
@@ -3089,7 +3113,8 @@ fn unit_restore(
     key: &[u8],
     stem: &[u8],
     ifaces: &[u8],
-    name: &[u8]
+    name: &[u8],
+    out_warn: &mut []u8
 ) -> bool {
     path := cache_record_path(store.root, "unit", key);
     if host::exists(path) == 0 {
@@ -3105,6 +3130,7 @@ fn unit_restore(
     mut obj_blob := []u8();
     mut iface_blob := []u8();
     mut facts_blob := []u8();
+    mut warn_blob := []u8();
     for i in rows.len() {
         w := words(item(&rows, i));
         if (2 <= w.len()) && eq(item(&w, 0), "links") {
@@ -3119,6 +3145,9 @@ fn unit_restore(
         if (2 <= w.len()) && eq(item(&w, 0), "facts") {
             facts_blob = item(&w, 1);
         }
+        if (2 <= w.len()) && eq(item(&w, 0), "warn") {
+            warn_blob = item(&w, 1);
+        }
     }
     if (links_blob.len() != 64) || (obj_blob.len() != 64) {
         cache_quarantine_record(path);
@@ -3132,6 +3161,9 @@ fn unit_restore(
         return false;
     }
     if (facts_blob.len() != 0) && !cache_blob_ok(&mut store, facts_blob) {
+        return false;
+    }
+    if (warn_blob.len() != 0) && !cache_blob_ok(&mut store, warn_blob) {
         return false;
     }
     if cache_blob_restore(&mut store, links_blob, unit_links_path(stem), 0) != 0 {
@@ -3150,6 +3182,12 @@ fn unit_restore(
         dest := path_join(ifaces, cat(name, ".facts"));
         if cache_blob_restore(&mut store, facts_blob, dest, 0) != 0 {
             return false;
+        }
+    }
+    if warn_blob.len() == 64 {
+        wbytes := read_if_present(path_join(path_join(store.root, "blob"), warn_blob));
+        if wbytes.len() != 0 {
+            push_bytes(out_warn, wbytes);
         }
     }
     return true;
@@ -4452,6 +4490,173 @@ fn said_has_warning(s: &[u8]) -> bool {
     }
     return false;
 }
+fn is_style_lint_header(line: &[u8]) -> bool {
+    return starts(line, "warning[W0004]: ")
+        || starts(line, "warning[W0005]: ")
+        || starts(line, "warning[W0006]: ")
+        || starts(line, "warning[W0007]: ");
+}
+fn is_warning_header(line: &[u8]) -> bool {
+    return starts(line, "warning[") || starts(line, "warning: ");
+}
+fn is_diag_header(line: &[u8]) -> bool {
+    return is_warning_header(line)
+        || starts(line, "error[")
+        || starts(line, "error: ")
+        || starts(line, "grail:");
+}
+fn said_has_error(s: &[u8]) -> bool {
+    mut i: u64 = 0;
+    while i < s.len() {
+        mut e := i;
+        while (e < s.len()) && (s[e] != 10) {
+            e += 1;
+        }
+        line := s[i..e];
+        if starts(line, "error[") || starts(line, "error: ") {
+            return true;
+        }
+        if e < s.len() {
+            i = e + 1;
+        } else {
+            break;
+        }
+    }
+    return false;
+}
+fn said_is_deny_warnings(s: &[u8]) -> bool {
+    needle := "(--deny-warnings)";
+    if s.len() < needle.len() {
+        return false;
+    }
+    mut i: u64 = 0;
+    while i + needle.len() <= s.len() {
+        if eq(s[i..i + needle.len()], needle) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+fn filter_error_output(s: &[u8]) -> []u8 {
+    if !said_has_error(s) || said_is_deny_warnings(s) {
+        return copy(s);
+    }
+    mut out := []u8();
+    mut i: u64 = 0;
+    mut skipping := false;
+    while i < s.len() {
+        mut e := i;
+        while (e < s.len()) && (s[e] != 10) {
+            e += 1;
+        }
+        line := s[i..e];
+        next_i := if e < s.len() { e + 1 } else { s.len() };
+        if skipping {
+            if line.len() == 0 {
+                skipping = false;
+                i = next_i;
+                continue;
+            }
+            if is_diag_header(line) {
+                skipping = false;
+            } else {
+                i = next_i;
+                continue;
+            }
+        }
+        if is_warning_header(line) {
+            skipping = true;
+            i = next_i;
+            continue;
+        }
+        push_bytes(&mut out, line);
+        if e < s.len() {
+            out.push(10);
+        }
+        i = next_i;
+    }
+    return out;
+}
+fn emit_deferred_warnings(s: &[u8], collapse_lints: bool) {
+    if s.len() == 0 {
+        return;
+    }
+    if !collapse_lints {
+        host::write_fd(2, s);
+        return;
+    }
+    mut out := []u8();
+    mut hidden_lints: u64 = 0;
+    mut i: u64 = 0;
+    mut skipping := false;
+    while i < s.len() {
+        mut e := i;
+        while (e < s.len()) && (s[e] != 10) {
+            e += 1;
+        }
+        line := s[i..e];
+        next_i := if e < s.len() { e + 1 } else { s.len() };
+        if skipping {
+            if line.len() == 0 {
+                skipping = false;
+                i = next_i;
+                continue;
+            }
+            if is_diag_header(line) {
+                skipping = false;
+            } else {
+                i = next_i;
+                continue;
+            }
+        }
+        if is_style_lint_header(line) {
+            hidden_lints += 1;
+            skipping = true;
+            i = next_i;
+            continue;
+        }
+        push_bytes(&mut out, line);
+        if e < s.len() {
+            out.push(10);
+        }
+        i = next_i;
+    }
+    if hidden_lints != 0 {
+        push_bytes(&mut out, "note: ");
+        push_bytes(&mut out, decimal(hidden_lints));
+        if hidden_lints == 1 {
+            push_bytes(&mut out, " style lint hidden (W0004-W0007); run `grail check` or pass `--warnings` to show\n");
+        } else {
+            push_bytes(&mut out, " style lints hidden (W0004-W0007); run `grail check` or pass `--warnings` to show\n");
+        }
+    }
+    if out.len() != 0 {
+        host::write_fd(2, out);
+    }
+    return;
+}
+fn run_capture_stderr(argv: [][]u8, out_stderr: &mut []u8) -> u64 {
+    pair := host::pipe();
+    if pair.len() < 2 {
+        return host::command(argv);
+    }
+    pid := host::spawn(argv, host::environment(), 1, pair[1]);
+    host::close(pair[1]);
+    if 9223372036854775807 < pid {
+        host::close(pair[0]);
+        return 1;
+    }
+    while true {
+        chunk := host::read_fd(pair[0], 65536);
+        if chunk.len() == 0 {
+            break;
+        }
+        push_bytes(out_stderr, chunk);
+    }
+    host::close(pair[0]);
+    return host::wait(pid);
+}
 fn is_need_std_status(st: u64) -> bool {
     return ((st & 127) == 0) && (((st / 256) & 255) == 79);
 }
@@ -4689,7 +4894,8 @@ fn per_module_build(
     progress_mode: u64 = 0,
     lib_kind: u64 = 0,
     lto_off: bool = false,
-    fast_check_key: &[u8] = ""
+    fast_check_key: &[u8] = "",
+    collapse_lints: bool = false
 ) -> u64 {
     compiler := item(&command, 0);
     mut flags := [][]u8();
@@ -5031,6 +5237,7 @@ fn per_module_build(
         mod_warns.push([]u8());
     }
     mut pending_stderr := []u8();
+    mut pending_errors := []u8();
     mut active_running := []u64();
     mut running: u64 = 0;
     mut build_failed := false;
@@ -5125,13 +5332,13 @@ fn per_module_build(
                         facts_hashes[g] = cached_facts;
                     }
                 } else {
-                    hit = unit_restore(&mut store, keys[g], stem, ifaces, name);
+                    hit = unit_restore(&mut store, keys[g], stem, ifaces, name, &mut cached_warn);
                 }
                 if hit {
                     state[g] = 2;
                     iface_ready[g] = 1;
                     cached_count += 1;
-                    if checking && (cached_warn.len() != 0) {
+                    if cached_warn.len() != 0 {
                         any_warn = true;
                         mod_warns[g] = cached_warn.clone();
                         push_bytes(&mut pending_stderr, cached_warn);
@@ -5405,12 +5612,11 @@ fn per_module_build(
             }
             min_heap_pop(&mut rec_q);
             if state[pick] == 4 {
-                progress_bar_clear(&mut prog);
                 mut line := cat("grail: not checked: `", groups[pick].name);
                 line = cat(line, "` depends on `");
                 line = cat(line, failed_read_idx(&groups, &all_read_idxs[pick]));
-                line = cat(line, "`, which has errors");
-                say(line);
+                line = cat(line, "`, which has errors\n");
+                push_bytes(&mut pending_errors, line);
                 groups[pick].done = 2;
                 failed += 1;
                 built += 1;
@@ -5465,22 +5671,12 @@ fn per_module_build(
                 if said.len() != 0 {
                     if status == 0 {
                         push_bytes(&mut pending_stderr, said);
+                    } else if checking {
+                        push_bytes(&mut pending_errors, filter_error_output(said));
                     } else {
                         progress_bar_clear(&mut prog);
-                        if pending_stderr.len() != 0 {
-                            host::write_fd(2, pending_stderr);
-                            pending_stderr.clear();
-                        }
-                        host::print(said);
-                    }
-                    if prog.enabled && prog.tty && (running > 0) && ((status == 0) || checking) {
-                        done_now := cached_count + finished_compiles + skipped_count;
-                        active := active_module_names(&groups, &state);
-                        if checking {
-                            progress_bar_draw(&mut prog, "Checking", done_now, total, active);
-                        } else {
-                            progress_bar_draw(&mut prog, "Building", done_now, total, active);
-                        }
+                        progress_finish(&mut prog, true);
+                        host::print(filter_error_output(said));
                     }
                 }
                 if checking && (status != 0) {
@@ -5556,11 +5752,13 @@ fn per_module_build(
                     if scratch_dir.len() != 0 { reload_remove_tree(scratch_dir); }
                     return 1;
                 }
+                mut build_warn := []u8();
+                if said_has_warning(&said) {
+                    build_warn = strip_fn_cache_lines(&said);
+                    any_warn = true;
+                    mod_warns[pick] = build_warn.clone();
+                }
                 if cache != 0 {
-                    mut build_warn := []u8();
-                    if said_has_warning(&said) {
-                        build_warn = strip_fn_cache_lines(&said);
-                    }
                     unit_file(&mut store, keys[pick], stem, ifaces, name, build_warn);
                 }
             }
@@ -5621,21 +5819,18 @@ fn per_module_build(
         }
         if !checking && build_failed && ((state[rec_q[0]] == 0) || (state[rec_q[0]] == 5)) {
             progress_bar_clear(&mut prog);
+            progress_finish(&mut prog, true);
             for ai in active_running.len() {
                 ag := active_running[ai];
                 host::close(pipes[ag]);
                 host::wait(pids[ag]);
                 state[ag] = 3;
             }
-            if pending_stderr.len() != 0 {
-                host::write_fd(2, pending_stderr);
-                pending_stderr.clear();
-            }
             for fg in gcount {
                 if (state[fg] == 3) && (statuses[fg] != 0) {
                     said := types::replace(&mut (&mut outputs[fg]), []u8());
                     if said.len() != 0 {
-                        host::print(said);
+                        host::print(filter_error_output(said));
                     }
                     break;
                 }
@@ -5823,10 +6018,6 @@ fn per_module_build(
     progress_bar_clear(&mut prog);
     // Compile loop succeeded (no status-79 discovery retry left): flush buffered non-TTY progress before linking.
     progress_finish(&mut prog, true);
-    if pending_stderr.len() != 0 {
-        host::write_fd(2, pending_stderr);
-        pending_stderr.clear();
-    }
     if checking {
         if (failed == 0) && (cache != 0) && (fast_check_key.len() != 0) && (diag_path.len() == 0) {
             mut all_warns := []u8();
@@ -5852,6 +6043,13 @@ fn per_module_build(
             cache_auto_gc(&mut store);
         }
         progress_finish(&mut prog, true);
+        if failed != 0 {
+            if pending_errors.len() != 0 {
+                host::print(pending_errors);
+            }
+        } else if pending_stderr.len() != 0 {
+            emit_deferred_warnings(pending_stderr, false);
+        }
         if scratch_dir.len() != 0 {
             reload_remove_tree(scratch_dir);
         }
@@ -5911,6 +6109,22 @@ fn per_module_build(
                     }
                 }
             }
+            if any_warn {
+                mut all_warns := []u8();
+                for gw in mod_warns.len() {
+                    if mod_warns[gw].len() != 0 {
+                        push_bytes(&mut all_warns, mod_warns[gw]);
+                    }
+                }
+                if all_warns.len() != 0 {
+                    wb := cache_blob_put_bytes(&mut store, path_join(dir, "prog.warn"), all_warns);
+                    if wb.len() == 64 {
+                        push_bytes(&mut record, "warn ");
+                        push_bytes(&mut record, wb);
+                        record.push(10);
+                    }
+                }
+            }
             cache_record_put(&mut store, "prog", program, record);
         }
     }
@@ -5919,6 +6133,9 @@ fn per_module_build(
         cache_auto_gc(&mut store);
     }
     progress_finish(&mut prog, true);
+    if pending_stderr.len() != 0 {
+        emit_deferred_warnings(pending_stderr, collapse_lints);
+    }
     return 0;
 }
 // A unit's link inputs, as `write_unit_links` left them.
@@ -8479,12 +8696,6 @@ fn cache_check_fast_hit(
         return 0;
     }
     cache_touch(c.root, "prog-check", key);
-    if warn_blob.len() == 64 {
-        wbytes := read_if_present(path_join(path_join(c.root, "blob"), warn_blob));
-        if wbytes.len() != 0 {
-            host::write_fd(2, wbytes);
-        }
-    }
     if show_progress {
         mut ms: u64 = 0;
         now := host::now_ms();
@@ -8498,6 +8709,12 @@ fn cache_check_fast_hit(
         host::print("grail: cache: ");
         host::print(parts);
         say(" hit, 0 miss; checked");
+    }
+    if warn_blob.len() == 64 {
+        wbytes := read_if_present(path_join(path_join(c.root, "blob"), warn_blob));
+        if wbytes.len() != 0 {
+            emit_deferred_warnings(wbytes, false);
+        }
     }
     return 1;
 }
@@ -8588,7 +8805,7 @@ fn cache_check_fast_put(
 }
 // The whole-program key is over every input the build reads, so a hit means nothing has to run: the
 // image in the store is the image this build would produce.
-fn cache_up_to_date(c: &mut Cache, key: &[u8], output: &[u8], show_progress: bool = false, started_ms: u64 = 0, verbose: bool = false) -> u64 {
+fn cache_up_to_date(c: &mut Cache, key: &[u8], output: &[u8], show_progress: bool = false, started_ms: u64 = 0, verbose: bool = false, collapse_lints: bool = false) -> u64 {
     blob := cache_field(c.root, "prog", key, "blob");
     if !cache_blob_ok_image(&mut c, blob) {
         return 0;
@@ -8602,8 +8819,16 @@ fn cache_up_to_date(c: &mut Cache, key: &[u8], output: &[u8], show_progress: boo
     }
     body := host::read_file(record);
     rows := lines(body);
+    mut warn_blob := []u8();
     for i in rows.len() {
         row := item(&rows, i);
+        if starts(row, "warn ") {
+            warn_blob = tail_from(row, 5);
+            if !cache_blob_ok(&mut c, warn_blob) {
+                return 0;
+            }
+            continue;
+        }
         // `link <digest> <path>` and `source <digest> <path>`: the digest is 64 hex, so the path
         // starts 65 bytes after the field name.
         mut skip := 0;
@@ -8646,6 +8871,12 @@ fn cache_up_to_date(c: &mut Cache, key: &[u8], output: &[u8], show_progress: boo
         host::print("grail: cache: ");
         host::print(count);
         host::print(" hit, 0 miss; program up to date\n");
+    }
+    if warn_blob.len() == 64 {
+        wbytes := read_if_present(path_join(path_join(c.root, "blob"), warn_blob));
+        if wbytes.len() != 0 {
+            emit_deferred_warnings(wbytes, collapse_lints);
+        }
     }
     return 1;
 }
@@ -8901,7 +9132,9 @@ struct Options {
     lto: u64,
     fast: u64,
     // `--emit-header`: emit C declarations for `pub extern "C"` exports to stdout (or `-o FILE`).
-    emit_header: u64
+    emit_header: u64,
+    // `--warnings`: show style lints (W0004-W0007) in full on `grail build` / `grail run`.
+    warnings: u64
 }
 // The code-generation flag vector, in one place: it is what the compiler is told, and what the build
 // cache keys on. Bit 0 check only, 1 debug, 2 deny ambient host, 3 split, 6 cache,
@@ -8977,7 +9210,9 @@ fn flag_bits(o: &Options, check_only: bool = false) -> u64 {
         + o.trap_policy
         * 17179869184
         + o.forbid_ambient
-        * 68719476736;
+        * 68719476736
+        + o.warnings
+        * 137438953472;
 }
 // The first `flags` line of /proc/cpuinfo with a space at each end, or empty.
 fn cpu_flags_line() -> []u8 {
@@ -9112,6 +9347,7 @@ const F_TRAP_ABORT: u64 = 65;
 const F_FORBID_AMBIENT: u64 = 66;
 const F_PACKAGE: u64 = 67;
 const F_EMIT_HEADER: u64 = 68;
+const F_WARNINGS: u64 = 69;
 // The flag table: every word the driver reads. `--` and a positional path are not rows - the first
 // ends the driver's words and the second is an input - so `options` handles both around the lookup.
 fn flag_table() -> []Flag {
@@ -9149,6 +9385,7 @@ fn flag_table() -> []Flag {
         Flag { word: copy("--verify-facts"), kind: FLAG_SWITCH, field: F_VERIFY_FACTS },
         Flag { word: copy("--show-derives"), kind: FLAG_SWITCH, field: F_SHOW_DERIVES },
         Flag { word: copy("--deny-warnings"), kind: FLAG_SWITCH, field: F_DENY_WARNINGS },
+        Flag { word: copy("--warnings"), kind: FLAG_SWITCH, field: F_WARNINGS },
         Flag { word: copy("--report"), kind: FLAG_TEXT, field: F_REPORT },
         Flag { word: copy("--strict-refinements"), kind: FLAG_SWITCH, field: F_STRICT },
         Flag { word: copy("--emit-ir"), kind: FLAG_SWITCH, field: F_EMIT_IR },
@@ -9285,6 +9522,8 @@ fn switch_on(o: &mut Options, field: u64) {
         o.no_cache = 1;
     } else if field == F_DENY_WARNINGS {
         o.deny_warnings = 1;
+    } else if field == F_WARNINGS {
+        o.warnings = 1;
     } else if field == F_EMIT_IR {
         o.emit_ir = 1;
     } else if field == F_DUMP_MIR {
@@ -9448,6 +9687,7 @@ fn options(args: &[[]u8]) -> Options {
         lto: 0,
         fast: 0,
         emit_header: 0,
+        warnings: eq(host::env("GRAIL_WARNINGS"), "1").u64(),
     };
     table := flag_table();
     mut i := 0;
@@ -13941,7 +14181,7 @@ fn help() {
     say("grail - the Grail compiler and project tool\n");
     say("usage:");
     say(
-        "  grail build [FILE.grl] [--json] [--diagnostics-json OUT.jsonl] [-o OUT] [--target x86_64|aarch64|riscv64|windows-x86_64|windows-aarch64|macos-x86_64|macos-aarch64|android-aarch64|android-x86_64|ios-aarch64|ios-simulator-aarch64] [--release [--lto=thin|off] [--cpu=x86-64|x86-64-v2|x86-64-v3|x86-64-v4|native]] [--fast|-O0] [--debug|--no-debug-info] [--shared|--staticlib] [--split] [--cache|--no-cache] [--report checks] [--strict-refinements] [--contracts=check|off] [--trap-policy=abort|contain] [--deny-ambient-host] [--deny-warnings] [--overflow=checked] [--interface DIR [--verify]]   (default standalone output: target/<stem>)"
+        "  grail build [FILE.grl] [--json] [--diagnostics-json OUT.jsonl] [-o OUT] [--target x86_64|aarch64|riscv64|windows-x86_64|windows-aarch64|macos-x86_64|macos-aarch64|android-aarch64|android-x86_64|ios-aarch64|ios-simulator-aarch64] [--release [--lto=thin|off] [--cpu=x86-64|x86-64-v2|x86-64-v3|x86-64-v4|native]] [--fast|-O0] [--debug|--no-debug-info] [--shared|--staticlib] [--split] [--cache|--no-cache] [--report checks] [--strict-refinements] [--contracts=check|off] [--trap-policy=abort|contain] [--deny-ambient-host] [--warnings] [--deny-warnings] [--overflow=checked] [--interface DIR [--verify]]   (default standalone output: target/<stem>)"
     );
     say(
         "  grail check [FILE.grl] [--json] [--no-cache] [--strict-refinements] [--contracts=check|off] [--trap-policy=abort|contain] [--deny-ambient-host] [--deny-warnings] [--trace-reads OUT]   type-check without building"
