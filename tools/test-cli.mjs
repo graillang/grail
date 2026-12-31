@@ -3848,4 +3848,93 @@ fn main() { f(); }
   rmSync(t38dir, { recursive: true, force: true });
   checks += 60;
 }
+// Deferred warning/lint placement & collapsed style lints (W0004-W0007) on `grail build` / `grail run`.
+{
+  const wdir = join(work, 'warnings-ux-defer');
+  const wpkg = join(wdir, 'pkg');
+  mkdirSync(join(wpkg, 'src'), { recursive: true });
+  writeFileSync(join(wpkg, 'grail.toml'), '[package]\nname = "wux"\nversion = "0.1.0"\nentry = "src/main.grl"\n');
+  writeFileSync(join(wpkg, 'src', 'dep.grl'), [
+    'module dep;',
+    'pub fn calc() -> u64 {',
+    '    unused_v := 9u64;',
+    '    mut no_mut := 1u64;',
+    '    mut acc := 0u64;',
+    '    if true {',
+    '        acc := 7u64;',
+    '        return acc + no_mut;',
+    '    }',
+    '    return acc;',
+    '}',
+    '',
+  ].join('\n'));
+  writeFileSync(join(wpkg, 'src', 'main.grl'), [
+    'module main;',
+    'use dep;',
+    'fn main() {',
+    '    x := dep::calc();',
+    '    if x == 0 { panic("impossible"); }',
+    '}',
+    '',
+  ].join('\n'));
+  const wEnv = { ...process.env, GRAIL_CACHE_DIR: join(wdir, 'cache') };
+  delete wEnv.GRAIL_WARNINGS;
+  delete wEnv.GRAIL_DENY_WARNINGS;
+
+  // Cold build: Linking & Finished appear BEFORE warnings; W0009 prints; W0004-W0007 collapse to 1 note.
+  const bCold = spawnSync(grail, ['build'], { cwd: wpkg, encoding: 'utf8', env: wEnv, timeout: 60_000 });
+  assert.equal(bCold.status, 0, bCold.stdout + bCold.stderr);
+  const finIdx = bCold.stderr.indexOf('    Finished target/wux in ');
+  const w9Idx = bCold.stderr.indexOf('warning[W0009]:');
+  const noteIdx = bCold.stderr.indexOf('note: 3 style lints hidden (W0004-W0007); run `grail check` or pass `--warnings` to show');
+  assert.ok(finIdx >= 0 && w9Idx > finIdx && noteIdx > w9Idx, `cold build ordering:\n${bCold.stderr}`);
+  assert.ok(!bCold.stderr.includes('warning[W0005]:') && !bCold.stderr.includes('warning[W0006]:'), `lints must stay collapsed on build:\n${bCold.stderr}`);
+
+  // Warm cached build with `--warnings` (and GRAIL_WARNINGS=1): replays Fresh + full warnings & lints.
+  const bWarmW = spawnSync(grail, ['build', '--warnings', '--verbose'], { cwd: wpkg, encoding: 'utf8', env: wEnv, timeout: 60_000 });
+  assert.equal(bWarmW.status, 0, bWarmW.stdout + bWarmW.stderr);
+  const freshIdx = bWarmW.stderr.indexOf('       Fresh wux ');
+  assert.ok(freshIdx >= 0 && bWarmW.stderr.indexOf('warning[W0005]:') > freshIdx && bWarmW.stderr.indexOf('warning[W0006]:') > freshIdx && bWarmW.stderr.indexOf('warning[W0009]:') > freshIdx, `warm --warnings:\n${bWarmW.stderr}`);
+  assert.ok(!bWarmW.stderr.includes('style lints hidden'), `warm --warnings must not hide lints:\n${bWarmW.stderr}`);
+
+  const bWarmEnv = spawnSync(grail, ['build'], { cwd: wpkg, encoding: 'utf8', env: { ...wEnv, GRAIL_WARNINGS: '1' }, timeout: 60_000 });
+  assert.equal(bWarmEnv.status, 0, bWarmEnv.stdout + bWarmEnv.stderr);
+  assert.ok(bWarmEnv.stderr.includes('warning[W0005]:') && !bWarmEnv.stderr.includes('style lints hidden'), `GRAIL_WARNINGS=1:\n${bWarmEnv.stderr}`);
+
+  // Check (cold & warm fast-hit): Finished check appears BEFORE warnings, and all lints show in full.
+  const cCold = spawnSync(grail, ['check', '--cache'], { cwd: wpkg, encoding: 'utf8', env: wEnv, timeout: 60_000 });
+  assert.equal(cCold.status, 0, cCold.stdout + cCold.stderr);
+  const cFin = cCold.stderr.indexOf('    Finished check in ');
+  assert.ok(cFin >= 0 && cCold.stderr.indexOf('warning[W0005]:') > cFin && cCold.stderr.indexOf('warning[W0009]:') > cFin && !cCold.stderr.includes('style lints hidden'), `check cold:\n${cCold.stderr}`);
+  const cHit = spawnSync(grail, ['check', '--cache'], { cwd: wpkg, encoding: 'utf8', env: wEnv, timeout: 60_000 });
+  assert.equal(cHit.status, 0, cHit.stdout + cHit.stderr);
+  const cHitFin = cHit.stderr.indexOf('    Finished check in ');
+  assert.ok(cHitFin >= 0 && cHit.stderr.indexOf('warning[W0005]:') > cHitFin && cHit.stderr.indexOf('warning[W0009]:') > cHitFin, `check warm hit:\n${cHit.stderr}`);
+
+  // Single-file `--no-cache` build: defers after Finished and collapses style lints unless `--warnings`.
+  const sFile = join(wdir, 'single.grl');
+  const sBin = join(wdir, 'single_bin');
+  writeFileSync(sFile, 'fn main() {\n    unused_x := 1u64;\n    mut s := 0u64;\n    if true { s := 2u64; println(f"{s}"); }\n}\n');
+  const sbDef = spawnSync(grail, ['build', '--no-cache', sFile, '-o', sBin], { cwd: wdir, encoding: 'utf8', env: wEnv, timeout: 60_000 });
+  assert.equal(sbDef.status, 0, sbDef.stdout + sbDef.stderr);
+  assert.ok(sbDef.stderr.indexOf('warning[W0009]:') > sbDef.stderr.indexOf('    Finished '), `single build order:\n${sbDef.stderr}`);
+  assert.ok(sbDef.stderr.includes('note: 2 style lints hidden (W0004-W0007);') && !sbDef.stderr.includes('warning[W0005]:'), `single build collapse:\n${sbDef.stderr}`);
+  const sbFull = spawnSync(grail, ['build', '--no-cache', '--warnings', sFile, '-o', sBin], { cwd: wdir, encoding: 'utf8', env: wEnv, timeout: 60_000 });
+  assert.equal(sbFull.status, 0, sbFull.stdout + sbFull.stderr);
+  assert.ok(sbFull.stderr.includes('warning[W0005]:') && !sbFull.stderr.includes('style lints hidden'), `single build --warnings:\n${sbFull.stderr}`);
+
+  // Hard compile error suppresses warnings from passing & failing modules (while `--deny-warnings` keeps them).
+  writeFileSync(join(wpkg, 'src', 'main.grl'), 'module main;\nuse dep;\nfn main() {\n    u := 1u64;\n    bad: u64 = "nope";\n}\n');
+  const bErr = spawnSync(grail, ['build'], { cwd: wpkg, encoding: 'utf8', env: wEnv, timeout: 60_000 });
+  assert.equal(bErr.status, 1);
+  const bErrAll = bErr.stdout + bErr.stderr;
+  assert.ok(bErrAll.includes('error[E0004]:') && !bErrAll.includes('warning[W000'), `build error must hide warnings:\n${bErrAll}`);
+  const cErr = spawnSync(grail, ['check', '--cache'], { cwd: wpkg, encoding: 'utf8', env: wEnv, timeout: 60_000 });
+  assert.equal(cErr.status, 1);
+  const cErrAll = cErr.stdout + cErr.stderr;
+  assert.ok(cErrAll.includes('error[E0004]:') && !cErrAll.includes('warning[W000'), `check error must hide warnings:\n${cErrAll}`);
+
+  rmSync(wdir, { recursive: true, force: true });
+  checks += 16;
+}
 console.log(`cli: ${checks} formatter/tool checks passed`);

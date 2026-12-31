@@ -110,8 +110,18 @@ A diagnostic without a code is rarer, and its message says everything there is t
 ## Warnings and `$deprecated`
 
 Non-fatal compiler warnings use the same source-excerpt format as errors (`warning[W...]: ...`)
-and print to stderr without aborting compilation. With `--diagnostics-json FILE`, each JSON record
-carries `"severity": "warning"` (or `"severity": "error"` for hard errors).
+and print to stderr at the end of the build or check (after `Linking`, `Finished`, or `Fresh`) so
+they never interrupt or bury live compiler progress. When a hard compile error fails a build or
+check, unrelated warnings are omitted so the error stays front-and-center. With
+`--diagnostics-json FILE`, every warning and lint record is emitted with `"severity": "warning"`
+(or `"severity": "error"` for hard errors).
+
+On `grail build` and `grail run`, style lints (`W0004`–`W0007`: unused import, unused binding,
+unnecessary `mut`, redundant scalar conversion) collapse by default into a single summary line at
+the end (`note: N style lints hidden (W0004-W0007); run `grail check` or pass `--warnings` to
+show`), while correctness and API warnings (`W0001`–`W0003`, `W0008`, `W0009`) still print in full.
+Pass `--warnings` (or set `GRAIL_WARNINGS=1`), run `grail check`, or pass `--deny-warnings` to see
+every warning and style lint in full (including on warm cache hits).
 
 Items marked `$deprecated` or `$deprecated("reason")` (functions, methods, structs, enums, errors,
 distinct types, interfaces, constants, statics, and `impl` blocks) emit `warning[W0001]` at every
