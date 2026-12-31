@@ -157,7 +157,7 @@ impl<I: Iterator> IterExt for I {
         out
     }
     fn count(self) -> u64 {
-        self.fold(0, |n: u64, _: I::Item| -> u64 n + 1)
+        self.fold(0, |n: u64, _: I::Item| -> u64 n.wrap_add(1))
     }
     fn any<G: FnMut(I::Item) -> bool>(self, test: G) -> bool {
         mut src := self;
@@ -757,12 +757,13 @@ pub struct Windows<a, $linear T> {
 impl<a, $linear T> Iterator for Windows<a, T> {
     type Item = (&a [T]);
     fn next(&mut self) -> (&a [T])? {
-        if self.rest.len() < self.size {
+        rest := self.rest;
+        size: u64 = self.size;
+        if (rest.len() == 0) || (rest.len() < size) {
             return None;
         }
-        out := self.rest[..self.size];
-        self.rest = self.rest[1..];
-        Some(out)
+        self.rest = rest[1..];
+        Some(rest[..size])
     }
 }
 
@@ -774,14 +775,16 @@ pub struct Chunks<a, $linear T> {
 impl<a, $linear T> Iterator for Chunks<a, T> {
     type Item = (&a [T]);
     fn next(&mut self) -> (&a [T])? {
-        n := self.rest.len();
-        if n == 0 {
+        rest := self.rest;
+        if rest.len() == 0 {
             return None;
         }
-        cut := if n < self.size { n } else { self.size };
-        out := self.rest[..cut];
-        self.rest = self.rest[cut..];
-        Some(out)
+        mut cut: u64 = self.size;
+        if cut > rest.len() {
+            cut = rest.len();
+        }
+        self.rest = rest[cut..];
+        Some(rest[..cut])
     }
 }
 impl<a, $linear T> Reversible for SliceIter<a, T> {
@@ -794,23 +797,34 @@ impl<a, $linear T> Reversible for SliceIter<a, T> {
 impl<a, $linear T> Iterator for SliceIter<a, T> {
     type Item = (&a T);
     fn next(&mut self) -> (&a T)? {
-        if self.at >= self.end {
+        // `end <= v.len()` always holds; testing the length here in place of a checked index is what
+        // lets `$no_panic` code iterate.
+        v := self.v;
+        at: u64 = self.at;
+        end: u64 = self.end;
+        if at >= end {
             return None;
         }
         if self.backwards {
-            self.end -= 1;
-            return Some(&self.v[self.end]);
+            last := end - 1;
+            if last >= v.len() {
+                return None;
+            }
+            self.end = last;
+            return Some(&v[last]);
         }
-        p := self.at;
-        self.at = p + 1;
-        Some(&self.v[p])
+        if at >= v.len() {
+            return None;
+        }
+        self.at = at + 1;
+        Some(&v[at])
     }
     fn fold<$linear A, G: FnMut(A, &a T) -> A>(self, init: A, g: G) -> A {
         mut acc := init;
         mut f := g;
         v := self.v;
-        mut i := self.at;
-        mut n := self.end;
+        mut i: u64 = self.at;
+        mut n: u64 = self.end;
         if n > v.len() {
             n = v.len();
         }

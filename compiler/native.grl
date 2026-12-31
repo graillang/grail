@@ -1579,6 +1579,8 @@ struct C {
     input_regions: []u64,
     none_start: u64,
     none_end: u64,
+    // Tokens of the `None`s no optional type has been given to yet (none_settle, stmt).
+    none_open: []u64,
     deny_ambient: u64,
     forbid_ambient: u64,
     host_optin: u64,
@@ -37110,7 +37112,10 @@ fn split_at_mut_statement(c: &mut C) {
     sstart := c.pos;
     v := expr(&mut c, 0);
     expect(&mut c, ",");
+    mid_lo := c.pos;
     m := expr(&mut c, 0);
+    mid_hi := c.pos;
+    named_len := (c.raw == 0) && (mid_lo == sstart + 2) && (kind_at(&mut c, sstart) == 1);
     expect(&mut c, ")");
     expect(&mut c, ";");
     require_type(&mut c, m.ty, 0);
@@ -37120,29 +37125,28 @@ fn split_at_mut_statement(c: &mut C) {
         fail(&mut c, "split_at_mut takes an exclusive slice: `&mut xs[a..b]` or a `&mut [T]`");
     }
     elem := ty_arg(&mut c, v.ty);
-    mut width := 8;
-    if k == 5 {
-        width = 1;
-    } else if flat_bytes(&mut c, elem) != 0 {
-        width = flat_bytes(&mut c, elem);
-    } else if byte_elem(&mut c, elem) {
-        width = 1;
-    } else if narrow_code(&mut c, elem) != 0 {
-        width = narrow_bytes(narrow_code(&mut c, elem));
-    }
+    width := if k == 5 { 1 } else { slice_elem_width(&mut c, elem) };
     observe(&mut c, v.t);
     len := apply(&mut c, "rt_len", one(v.t));
     ownership::open_group(&mut c.check);
     mut args := two(v.t, imm(&mut c, 0));
     args.push(m.t);
     args.push(imm(&mut c, width));
-    lo := view_into(&mut c, "rt_vslice_into", args);
+    // `mid <= xs.len()` is the one condition, checked by the first half; the second then holds.
+    mut proved := false;
+    if named_len {
+        mut len_term := tok_text(&mut c, sstart);
+        push_bytes(&mut len_term, ".len");
+        proved = pv_ir_live(&c) && pv_bound_le(&mut c, sstart - 1, mid_lo, mid_hi, 0, 0, len_term);
+    }
+    c.fx_verified_index = (proved && (c.verify_facts != 0)).u64();
+    lo := view_into(&mut c, if proved && (c.verify_facts == 0) { "rt_vslice_into_ok" } else { "rt_vslice_into" }, args);
     own(&mut c, lo, v.ty);
     view_bonds(&mut c, lo, v.t, 1, false);
     mut args2 := two(v.t, m.t);
     args2.push(len);
     args2.push(imm(&mut c, width));
-    hi := view_into(&mut c, "rt_vslice_into", args2);
+    hi := view_into(&mut c, "rt_vslice_into_ok", args2);
     own(&mut c, hi, v.ty);
     view_bonds(&mut c, hi, v.t, 1, false);
     ownership::close_group(&mut c.check);
@@ -45813,6 +45817,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         input_regions: []u64(),
         none_start: s.none_start,
         none_end: s.none_end,
+        none_open: []u64(),
         deny_ambient: s.deny_ambient,
         forbid_ambient: s.forbid_ambient,
         host_optin: s.host_optin,
@@ -61621,7 +61626,8 @@ fn fx_index_accessor(name: &[u8]) -> bool {
         || same(name, "rt_at") || same(name, "rt_at2") || same(name, "rt_at4") || same(name, "rt_atb") || same(name, "rt_slotw")
         || same(name, "rt_aslot") || same(name, "rt_write") || same(name, "rt_int_from_f64")
         || same(name, "rt_bytes_swap") || same(name, "rt_vec_swap") || same(name, "rt_vec_swap2")
-        || same(name, "rt_vec_swap4") || same(name, "rt_vec_swapw");
+        || same(name, "rt_vec_swap4") || same(name, "rt_vec_swapw")
+        || same(name, "rt_slice_into") || same(name, "rt_vslice_into") || same(name, "rt_aslice_into");
 }
 // Keep the operation behind an implicit allocation or the target of an indirect call.
 fn fx_why(c: &mut C, why: &[u8]) {
@@ -62119,7 +62125,7 @@ fn fx_det_runtime(s: &[u8]) -> bool {
         || same(s, "rt_pop") || same(s, "rt_pop2") || same(s, "rt_pop4") || same(s, "rt_popb")
         || same(s, "rt_pop_quiet") || same(s, "rt_pop2_quiet") || same(s, "rt_pop4_quiet") || same(s, "rt_popb_quiet")
         || same(s, "rt_copy") || same(s, "rt_vec_copy") || same(s, "rt_vec_copyw") || same(s, "rt_vec_copywa") || same(s, "rt_vec_copy2") || same(s, "rt_vec_copy4") || same(s, "rt_alloc_aligned") || same(s, "rt_flat_box_aligned") || same(s, "rt_grow_aligned") || same(s, "rt_pushwka") || same(s, "rt_pushwa") || same(s, "rt_vec_insertwka") || same(s, "rt_vec_insertwa") || same(s, "rt_reserve_aligned")
-        || same(s, "rt_slice") || same(s, "rt_slice_into") || same(s, "rt_slice_into_ok") || same(s, "rt_slice_get_into") || same(s, "rt_str_get_into") || same(s, "rt_vslice") || same(s, "rt_vslice_into") || same(s, "rt_vslice_into_ok") || same(s, "rt_aslice_into") || same(s, "rt_aslice_into_ok")
+        || same(s, "rt_slice") || same(s, "rt_slice_into") || same(s, "rt_slice_into_ok") || same(s, "rt_slice_get_into") || same(s, "rt_vslice_get_into") || same(s, "rt_str_get_into") || same(s, "rt_vslice") || same(s, "rt_vslice_into") || same(s, "rt_vslice_into_ok") || same(s, "rt_aslice_into") || same(s, "rt_aslice_into_ok")
         || same(s, "rt_fill") || same(s, "rt_fill2") || same(s, "rt_fill4") || same(s, "rt_fillb") || same(s, "rt_fillw")
         || same(s, "rt_slotu") || same(s, "rt_slot2u") || same(s, "rt_slot4u") || same(s, "rt_slotbu") || same(s, "rt_slotwu") || same(s, "rt_atbu") || same(s, "rt_at2u") || same(s, "rt_at4u")
         || same(s, "rt_xchg") || same(s, "rt_swap")
@@ -64525,7 +64531,7 @@ fn fx_reuse_runtime(s: &[u8]) -> bool {
         || same(s, "rt_pushw") || same(s, "rt_pushwk") || same(s, "rt_pushb_checked")
         || same(s, "rt_bytes_truncate") || same(s, "rt_bytes_insert") || same(s, "rt_bytes_remove")
         || same(s, "rt_bytes_swap") || same(s, "rt_bytes_contains") || same(s, "rt_bytes_from")
-        || same(s, "rt_str_slice_into") || same(s, "rt_str_get_into") || same(s, "rt_slice_get_into")
+        || same(s, "rt_str_slice_into") || same(s, "rt_str_get_into") || same(s, "rt_slice_get_into") || same(s, "rt_vslice_get_into")
         || same(s, "rt_vec_insert") || same(s, "rt_vec_insertb") || same(s, "rt_vec_insert2")
         || same(s, "rt_vec_insert4") || same(s, "rt_vec_insertw") || same(s, "rt_vec_insertwk");
 }
@@ -65474,7 +65480,37 @@ fn fx_report(c: &mut C) {
                     if (cl > br + 1) && (cl < c.toks.len()) {
                         lo_b := c.toks[br + 1].start;
                         hi_b := c.toks[cl - 1].end;
-                        if (hi_b > lo_b) && (hi_b <= c.src.len()) && (hi_b - lo_b <= 64) {
+                        mut dots := 0;
+                        for di in br + 1..cl {
+                            if (dots == 0) && (kind_at(&mut c, di) == 46) && (kind_at(&mut c, di + 1) == 46) {
+                                dots = di;
+                            }
+                        }
+                        if (dots != 0) && (cl > br + 3) && (hi_b > lo_b) && (hi_b <= c.src.len()) && (hi_b - lo_b <= 64) && !is_at(&mut c, dots + 2, "=") {
+                            // `v[lo..hi]`: the bounds are in order and within the length.
+                            mut need := []u8();
+                            if dots > br + 1 {
+                                push_bytes(&mut need, slice_bytes(c.src, lo_b, c.toks[dots - 1].end));
+                                push_bytes(&mut need, " <= ");
+                            }
+                            if dots + 2 < cl {
+                                top := slice_bytes(c.src, c.toks[dots + 2].start, hi_b);
+                                push_bytes(&mut need, top);
+                                if dots > br + 1 {
+                                    push_bytes(&mut need, " && ");
+                                    push_bytes(&mut need, top);
+                                }
+                                push_bytes(&mut need, " <= ");
+                            }
+                            push_bytes(&mut need, seq_s);
+                            push_bytes(&mut need, ".len()");
+                            push_bytes(&mut msg, "\n = could not prove `");
+                            push_bytes(&mut msg, need);
+                            push_bytes(&mut msg, "`; add it as a `requires`, or guard with `if ");
+                            push_bytes(&mut msg, need);
+                            push_bytes(&mut msg, "`");
+                            hint_added = true;
+                        } else if (dots == 0) && (hi_b > lo_b) && (hi_b <= c.src.len()) && (hi_b - lo_b <= 64) {
                             idx_s := slice_bytes(c.src, lo_b, hi_b);
                             push_bytes(&mut msg, "\n = could not prove `");
                             push_bytes(&mut msg, idx_s);
@@ -70547,16 +70583,41 @@ fn constructor_hint(c: &mut C, decl: u64, explicit: u64) -> u64 {
             return h;
         }
     }
-    result := c.result;
-    // No `-> T` to read the type from: `c.result` is unknown where nothing is being returned
-    // (a top-level statement, and every expression compiled in isolation for inference).
-    if result != 18446744073709551615 {
-        h := unwrap_expected_target(&mut c, result, EXPECT_DECL, decl, 0);
+    return NO_TYPE;
+}
+// What the enclosing function returns, when it is a `decl`: a suggestion for a constructor whose
+// context names no type, since that value may be the one returned later. Each argument it suggests is
+// used only where the value written there fits it (soft_adopt), so a constructor unrelated to the
+// return value keeps its own types.
+fn constructor_suggestion(c: &mut C, decl: u64, hint: u64) -> []u64 {
+    // `c.result` is NO_TYPE where nothing is being returned (a top-level statement, and every
+    // expression compiled in isolation for inference).
+    if (hint == NO_TYPE) && (c.decls[decl].types != 0) && (c.result != NO_TYPE) {
+        h := unwrap_expected_target(&mut c, c.result, EXPECT_DECL, decl, 0);
         if h != NO_TYPE {
-            return h;
+            return type_args(&mut c, h);
         }
     }
-    return NO_TYPE;
+    return []u64();
+}
+// `v`, written at [start, end) for a member of type `formal`, as the suggested type if it fits it.
+fn soft_adopt(c: &mut C, v: Val, start: u64, end: u64, formal: u64, map: &[u64], soft: &[u64]) -> Val {
+    if (soft.len() == 0) || !mentions_unbound(&mut c, formal, &map) {
+        return v;
+    }
+    target := bind_types(&mut c, formal, &soft);
+    if (same_type(&mut c, v.ty, target) == 0) && can_adopt_into_member(&mut c, v.ty, target, start, end) {
+        return adopt_value(&mut c, v, start, end, target);
+    }
+    return v;
+}
+// Parameters no member decided take the suggestion.
+fn soft_fill(map: &mut []u64, soft: &[u64]) {
+    for i in soft.len() {
+        if map[i] == NO_TYPE {
+            map[i] = soft[i];
+        }
+    }
 }
 fn constructor_map(c: &mut C, decl: u64, hint: u64) -> []u64 {
     d := &c.decls[decl];
@@ -72680,6 +72741,8 @@ fn inclusive_slice_end(c: &mut C, bound: u64) -> u64 {
 // `a[lo..hi]` / `a[lo..=hi]` (either bound optional), after the `[`: a slice of elements checked against N.
 fn array_subslice(c: &mut C, value: Val, x: Val, access: u64) -> Val {
     guard := index_guard(&mut c, x.t, false);
+    bracket := c.pos - 1;
+    mut span := []u64[0, 0, 0, 0];
     mut lo_slot := 0;
     mut full_lo := false;
     refuse_slice_colon(&mut c);
@@ -72693,6 +72756,8 @@ fn array_subslice(c: &mut C, value: Val, x: Val, access: u64) -> Val {
         c.no_range = old_nr;
         lo = adopt_unsigned_index(&mut c, lo, bstart, c.pos);
         lo_slot = lo.t;
+        span[0] = bstart;
+        span[1] = c.pos;
     }
     range_sep(&mut c);
     inclusive := eat(&mut c, "=");
@@ -72709,6 +72774,8 @@ fn array_subslice(c: &mut C, value: Val, x: Val, access: u64) -> Val {
         mut hi := expr(&mut c, 0);
         hi = adopt_unsigned_index(&mut c, hi, bstart, c.pos);
         hi_slot = hi.t;
+        span[2] = bstart;
+        span[3] = c.pos;
         if inclusive {
             hi_slot = inclusive_slice_end(&mut c, hi_slot);
         }
@@ -72739,7 +72806,8 @@ fn array_subslice(c: &mut C, value: Val, x: Val, access: u64) -> Val {
     args.push(hi.t);
     args.push(imm(&mut c, array_elem_bytes(&mut c, elem)));
     mut slot := 0;
-    if full_lo && full_hi {
+    full := full_lo && full_hi;
+    if full || (!inclusive && pv_slice_ok(&mut c, bracket, span[0], span[1], span[2], span[3], array_len(&mut c, x.ty))) {
         slot = view_into(&mut c, "rt_aslice_into_ok", args);
     } else {
         args.push(imm(&mut c, array_len(&mut c, x.ty)));
@@ -72997,6 +73065,7 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
         fail(&mut c, "enum requires variant constructor");
     }
     hint := constructor_hint(&mut c, d, explicit);
+    soft := constructor_suggestion(&mut c, d, hint);
     mut map := constructor_map(&mut c, d, hint);
     mut seen := []u64();
     mut sources := []u64();
@@ -73206,6 +73275,8 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
             mut context := NO_TYPE;
             if !mentions_unbound(&mut c, field, &map) {
                 context = bind_types(&mut c, field, &map);
+            } else if soft.len() != 0 {
+                context = bind_types(&mut c, field, &soft);
             }
             mut v := val(0, 0);
             // Point { x, y } is shorthand for Point { x: x, y: y }.
@@ -73233,6 +73304,7 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
             }
             seen.push(k);
             ft := field_ty(&mut c, d, k);
+            v = soft_adopt(&mut c, v, astart, aend, ft, &map, &soft);
             if literal_target(&mut c, ft) && (c.lit_start == astart) && (c.lit_end == aend) {
                 if adopt_literal(&mut c, astart, aend, ft) {
                     v = val(v.t, ft);
@@ -73335,6 +73407,7 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
             }
         }
     }
+    soft_fill(&mut map, &soft);
     if update_base.ty != 0 {
         base_ty := base_type(&mut c, update_base.ty);
         if (ty_kind(&mut c, base_ty) != ty_kind(&mut c, constructed_type(&mut c, d, hint, map.clone())))
@@ -73871,6 +73944,7 @@ fn variant(c: &mut C, d: u64, name: &[u8], explicit: u64) -> Val {
         }
     }
     hint := constructor_hint(&mut c, d, explicit);
+    soft := constructor_suggestion(&mut c, d, hint);
     mut map := constructor_map(&mut c, d, hint);
     k := find_field(&mut c, d, name);
     vkind := c.fields[c.decls[d].first + k].variant_kind;
@@ -73947,8 +74021,9 @@ fn variant(c: &mut C, d: u64, name: &[u8], explicit: u64) -> Val {
                 ectx = eexp;
             }
             estart := c.pos;
-            mut ev := expr_expected(&mut c, 0, ectx);
+            mut ev := expr_expected(&mut c, 0, if (ectx == NO_TYPE) && (soft.len() != 0) { bind_types(&mut c, eexp, &soft) } else { ectx });
             eend := c.pos;
+            ev = soft_adopt(&mut c, ev, estart, eend, eexp, &map, &soft);
             infer_union_member(&mut c, eexp, ev.ty, &mut map);
             mut did_adopt: u64 = 0;
             if ectx != NO_TYPE {
@@ -74030,10 +74105,13 @@ fn variant(c: &mut C, d: u64, name: &[u8], explicit: u64) -> Val {
         mut context := NO_TYPE;
         if !mentions_unbound(&mut c, expected, &map) {
             context = bind_types(&mut c, expected, &map);
+        } else if soft.len() != 0 {
+            context = bind_types(&mut c, expected, &soft);
         }
         start := c.pos;
         mut v := expr_expected(&mut c, 0, context);
         end := c.pos;
+        v = soft_adopt(&mut c, v, start, end, expected, &map, &soft);
         infer_union_member(&mut c, expected, v.ty, &mut map);
         mut resolved := (!mentions_unbound(&mut c, expected, &map)).u64();
         if resolved != 0 {
@@ -74073,6 +74151,7 @@ fn variant(c: &mut C, d: u64, name: &[u8], explicit: u64) -> Val {
         return val(tslot, tty);
     }
     tag := imm(&mut c, k);
+    soft_fill(&mut map, &soft);
     ty := constructed_type(&mut c, d, hint, map);
     mut pty := 1;
     if has != 0 {
@@ -80421,7 +80500,7 @@ fn fstring_names_into(text: &[u8], out: &mut [][]u8) {
             mut field := false;
             if i > 0 {
                 pk := toks[i - 1].kind;
-                field = (pk == 46) || (pk == 260);
+                field = ((pk == 46) && !((i > 1) && (toks[i - 2].kind == 46))) || (pk == 260);
             }
             if !field {
                 out.push(code[toks[i].start..toks[i].end].to_vec());
@@ -81455,6 +81534,9 @@ fn print_value_inner(c: &mut C, input: Val, newline: u64, keep: u64) {
                 }
                 return;
             }
+            // Elements such as `u64?` or a tuple print through their `debug::Debug`, whose module this
+            // program may not have needed until now.
+            maybe_request_auto_std(&mut c, "debug");
             fail(&mut c, "print requires vector elements that can be printed");
         }
         acc := invoke(&mut c, "rt_new", []u64());
@@ -86290,6 +86372,26 @@ fn can_adopt_into_member_rec(c: &mut C, actual: u64, target: u64, start: u64, en
     }
     return false;
 }
+// The `None` at token `at` was given its optional type.
+fn none_settle(c: &mut C, at: u64) {
+    mut i := c.none_open.len();
+    while i > 0 {
+        i -= 1;
+        if c.none_open[i] == at {
+            _ := c.none_open.remove(i);
+        }
+    }
+}
+// A `None` written since `mark` that nothing gave an optional type has no type of its own: its slot
+// is a raw 0, which must not go on as a `u64`.
+fn none_untyped(c: &mut C, mark: u64) {
+    if (mark < c.none_open.len()) && (c.raw == 0) && (c.quiet == 0) && (c.tolerant == 0) {
+        at := c.none_open[mark];
+        diag_help(&mut c, "say which optional it is, for example `x: u64? = None`");
+        fail_at(&mut c, at, "`None` needs an expected optional type");
+    }
+    c.none_open.truncate(mark);
+}
 fn adopt_value(c: &mut C, initial: Val, start: u64, end: u64, expected: u64) -> Val {
     mut v := initial;
     if (c.raw == 0) && (expected != 0) && (expected != NO_TYPE) {
@@ -86429,6 +86531,7 @@ fn adopt_value(c: &mut C, initial: Val, start: u64, end: u64, expected: u64) -> 
     }
     v = hint_use(&mut c, v, start, end, expected);
     if (c.none_start == start) && (c.none_end == end) && is_option_storage(&mut c, expected) {
+        none_settle(&mut c, end - 1);
         tag := imm(&mut c, none_tag(&mut c, expected));
         payload := imm(&mut c, 0);
         mut slot := 0;
@@ -87756,6 +87859,10 @@ fn builtin_readonly_method(c: &mut C, m: &[u8], recv: u64) -> bool {
     return false;
 }
 // Index + 1 of `name` in `names`, or 0.
+// Whether token `i` follows a range's `..` (`v[..n]`, `0..n`): it is a name there, not a field.
+fn after_dotdot(c: &mut C, i: u64) -> bool {
+    return (i > 1) && (kind_at(&mut c, i - 1) == 46) && (kind_at(&mut c, i - 2) == 46);
+}
 fn capture_index(names: &[[]u8], name: &[u8]) -> u64 {
     for j in names.len() {
         x := &names[j];
@@ -88650,7 +88757,7 @@ fn capture_given_away_fstring(c: &mut C, name: &[u8], src: &[u8], body_start: u6
                 }
                 pk := if ti > 0 { toks[ti - 1].kind } else { 0 };
                 nk := if ti + 1 < ntok { toks[ti + 1].kind } else { 0 };
-                if (pk == 46) || (pk == 260) || (pk == 38) || (pk == 281) || (nk == 260) {
+                if ((pk == 46) && !((ti > 1) && (toks[ti - 2].kind == 46))) || (pk == 260) || (pk == 38) || (pk == 281) || (nk == 260) {
                     continue;
                 }
                 if nk == 58 {
@@ -88769,7 +88876,7 @@ fn capture_written_in_fstring(c: &mut C, name: &[u8], src: &[u8], body_start: u6
                 continue;
             }
             pk := if ti > 0 { toks[ti - 1].kind } else { 0 };
-            if (pk == 46) || (pk == 260) {
+            if ((pk == 46) && !((ti > 1) && (toks[ti - 2].kind == 46))) || (pk == 260) {
                 continue;
             }
             if (ti > 1) && (toks[ti - 2].kind == 38) && same(hole[toks[ti - 1].start..toks[ti - 1].end], "mut") {
@@ -88880,7 +88987,7 @@ fn capture_given_away(c: &mut C, name: &[u8], from: u64, to: u64, ty: u64) -> bo
         pk := kind_at(&mut c, i - 1);
         nk := kind_at(&mut c, i + 1);
         // A field name, a borrow, a dereference (`r.*` is lexed with its star first), a label.
-        if (pk == 46) || (pk == 260) || (pk == 38) || (pk == 281) || ((nk == 58) && !lv_colon_in_brackets(&c, i)) || (nk == 260) {
+        if ((pk == 46) && !after_dotdot(&mut c, i)) || (pk == 260) || (pk == 38) || (pk == 281) || ((nk == 58) && !lv_colon_in_brackets(&c, i)) || (nk == 260) {
             continue;
         }
         if nk == 40 {
@@ -89403,7 +89510,7 @@ fn closure_literal(c: &mut C) -> Val {
             mut skip := 0;
             if i > 0 {
                 pk := kind_at(&mut c, i - 1);
-                if (pk == 46) || (pk == 260) {
+                if ((pk == 46) && !after_dotdot(&mut c, i)) || (pk == 260) {
                     skip = 1;
                 }
             }
@@ -92546,8 +92653,10 @@ fn method_receiver(c: &mut C, input: u64, inty: u64, xty: u64, formal: u64) -> V
                 if (index == 0) && (c.raw == 0)
                     && (((ty_kind(&mut c, inty) == 8) && is_copy_record(&mut c, inty))
                         || ((ty_kind(&mut c, base_type(&mut c, inty)) == 39) && !affine(&mut c, base_type(&mut c, inty)))
+                        || integer(&mut c, base_type(&mut c, inty)) || is_float(&mut c, base_type(&mut c, inty))
+                        || is_bool(&mut c, base_type(&mut c, inty)) || (ty_kind(&mut c, base_type(&mut c, inty)) == 22)
                         || plain(&mut c, base_type(&mut c, inty))) {
-                    // A Copy record made by an expression (`Point::new(1, 2).sum()`) has no owner to
+                    // A number, bool, char or Copy record made by an expression (`Point::new(1, 2).sum()`) has no owner to
                     // track: it gets a place of its own for the borrow the call takes.
                     index = copy_place(&mut c, input, inty);
                 }
@@ -95127,7 +95236,8 @@ fn pat_slice_elem(c: &mut C, slot: u64, ty0: u64, idx_slot: u64, const_idx: u64,
     return (val_s, addr_s);
 }
 
-// Build a subslice `[prefix .. len - suffix]` for S16 slice `..rest` binding.
+// Build a subslice `[prefix .. len - suffix]` for S16 slice `..rest` binding. The pattern has already
+// matched, so the length is at least `prefix + suffix` and the bounds need no check.
 fn pat_slice_rest_val(c: &mut C, slot: u64, ty0: u64, slen: u64, prefix_len: u64, suffix_len: u64) -> Val {
     ty := base_type(&mut c, ty0);
     sk := ty_kind(&mut c, ty);
@@ -95136,7 +95246,7 @@ fn pat_slice_rest_val(c: &mut C, slot: u64, ty0: u64, slen: u64, prefix_len: u64
     if (sk == 5) && !is_str(&mut c, ty) {
         write := ty_mode(&mut c, ty);
         vty := intern_full(&mut c, 5, 0, write, []u64());
-        res := view_into(&mut c, "rt_slice_into", three(slot, start_s, end_s));
+        res := view_into(&mut c, "rt_slice_into_ok", three(slot, start_s, end_s));
         own(&mut c, res, vty);
         view_bonds(&mut c, res, slot, write, false);
         return val(res, vty);
@@ -95146,15 +95256,14 @@ fn pat_slice_rest_val(c: &mut C, slot: u64, ty0: u64, slen: u64, prefix_len: u64
         eb := array_elem_bytes(&mut c, elem);
         mut args := three(slot, start_s, end_s);
         args.push(imm(&mut c, eb));
-        args.push(imm(&mut c, array_len(&mut c, ty)));
-        res := view_into(&mut c, "rt_aslice_into", args);
+        res := view_into(&mut c, "rt_aslice_into_ok", args);
         sty := intern_full(&mut c, 27, elem, 0, []u64());
         own(&mut c, res, sty);
         view_bonds(&mut c, res, slot, 0, false);
         return val(res, sty);
     }
     write := ty_mode(&mut c, ty) != 0;
-    return slice_between(&mut c, slot, elem, start_s, end_s, write);
+    return slice_between_mode(&mut c, slot, elem, start_s, end_s, write, true);
 }
 
 // ---- PHASE 1: Non-destructive pattern testing (NEVER moves, drops, or modifies ownership) ------
@@ -97597,12 +97706,13 @@ fn text_get(c: &mut C, xt: u64, xty: u64) -> Val {
     move_out(&mut c, val(dst, rvty));
     return val(out, opt);
 }
-// `b.get(lo..hi)` / `b.get_mut(lo..hi)` on bytes (`&[u8]`, `&mut [u8]`, `[]u8`): `Some` of the
-// byte subslice when `0 <= lo <= hi <= b.len()`, `None` otherwise. Never traps.
-fn bytes_get(c: &mut C, inty: u64, xt: u64, xty: u64, write: bool) -> Val {
+// `v.get(lo..hi)` / `v.get_mut(lo..hi)` on a vector or slice, of bytes or any element: `Some` of the
+// subslice when `0 <= lo <= hi <= v.len()`, `None` otherwise. Never traps.
+fn slice_get(c: &mut C, inty: u64, xt: u64, xty: u64, write: bool) -> Val {
     if write {
-        if (ty_kind(&mut c, xty) == 5) && (ty_mode(&mut c, xty) == 0) {
-            fail(&mut c, "cannot get mutable subslice from a shared `&[u8]` slice");
+        xk := ty_kind(&mut c, xty);
+        if ((xk == 5) || (xk == 27)) && (ty_mode(&mut c, xty) == 0) {
+            fail(&mut c, "cannot get mutable subslice from a shared slice");
         }
         if (ty_kind(&mut c, inty) == 7) && (ty_mode(&mut c, inty) == 0) {
             fail(&mut c, "cannot get mutable subslice through a shared reference");
@@ -97610,7 +97720,13 @@ fn bytes_get(c: &mut C, inty: u64, xt: u64, xty: u64, write: bool) -> Val {
         require_write(&mut c, xt);
     }
     wmode := write.u64();
-    vty := intern_full(&mut c, 5, 0, wmode, []u64());
+    typed := (ty_kind(&mut c, xty) == 6) || (ty_kind(&mut c, xty) == 27);
+    vty := if typed {
+        elem := ty_arg(&mut c, xty);
+        intern_full(&mut c, 27, elem, wmode, []u64())
+    } else {
+        intern_full(&mut c, 5, 0, wmode, []u64())
+    };
     slot := view_of(&mut c, xt);
     own(&mut c, slot, vty);
     view_bonds(&mut c, slot, xt, wmode, false);
@@ -97632,10 +97748,10 @@ fn bytes_get(c: &mut C, inty: u64, xt: u64, xty: u64, write: bool) -> Val {
         }
     }
     if !eat_dotdot(&mut c) {
-        fail(&mut c, "`get` on bytes takes a byte range `b.get(lo..hi)` or an element index `b.get(i)`");
+        fail(&mut c, "`get` takes a range `v.get(lo..hi)` or an element index `v.get(i)`");
     }
     if eat(&mut c, "=") {
-        fail(&mut c, "`get` on bytes takes a half-open range `lo..hi`, not `lo..=hi`");
+        fail(&mut c, "`get` takes a half-open range `lo..hi`, not `lo..=hi`");
     }
     mut hi := 0;
     if is(&mut c, ")") {
@@ -97650,8 +97766,13 @@ fn bytes_get(c: &mut C, inty: u64, xt: u64, xty: u64, write: bool) -> Val {
     dst := frame_alloc_as(&mut c, 2, 1);
     mut args := two(slot, lo);
     args.push(hi);
+    if typed {
+        elem := ty_arg(&mut c, xty);
+        width := slice_elem_width(&mut c, elem);
+        args.push(imm(&mut c, width));
+    }
     args.push(dst);
-    ok := invoke(&mut c, "rt_slice_get_into", args);
+    ok := invoke(&mut c, if typed { "rt_vslice_get_into" } else { "rt_slice_get_into" }, args);
     own(&mut c, dst, vty);
     view_bonds(&mut c, dst, slot, wmode, false);
     release_temporary(&mut c, slot);
@@ -99980,9 +100101,9 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
     // all (protocol_method_name, builtin_method_name), except that `contains` on a vector of integers
     // or bools stays the compiler's own (builtin_contains). A declared type's own methods were looked
     // up above (k == 8).
-    bytes_range_get := (c.raw == 0) && ((k == 3) || ((k == 5) && !is_str(&mut c, xty)))
+    slice_range_get := (c.raw == 0) && ((k == 3) || (k == 6) || (k == 27) || ((k == 5) && !is_str(&mut c, xty)))
         && (same(name, "get") || same(name, "get_mut")) && range_argument_ahead(&mut c);
-    if ((k != 8) || written) && !(same(name, "contains") && builtin_contains(&mut c, xty)) && !bytes_range_get {
+    if ((k != 8) || written) && !(same(name, "contains") && builtin_contains(&mut c, xty)) && !slice_range_get {
         direct := inherent_method_split(&mut c, xty, name);
         mut method := direct.0;
         // Concrete `impl [u8]` methods take priority over `impl<T> T[]` methods.
@@ -100575,9 +100696,9 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
         bt := bool_type(&mut c);
         return val(r, bt);
     }
-    if (c.raw == 0) && ((k == 3) || ((k == 5) && !is_str(&mut c, xty)))
+    if (c.raw == 0) && ((k == 3) || (k == 6) || (k == 27) || ((k == 5) && !is_str(&mut c, xty)))
         && (same(name, "get") || same(name, "get_mut")) && range_argument_ahead(&mut c) {
-        res := bytes_get(&mut c, inty, xt, xty, same(name, "get_mut"));
+        res := slice_get(&mut c, inty, xt, xty, same(name, "get_mut"));
         release_temporary(&mut c, input);
         return res;
     }
@@ -103918,7 +104039,7 @@ fn primary_operand_slow(c: &mut C, expected: u64, k: u64) -> Val {
     }
     if k == 33 {
         advance(&mut c);
-        operand := expr(&mut c, 11);
+        operand := scalar_operand(&mut c, expr(&mut c, 11));
         ot := operand.ty;
         // `!` is logical NOT on a bool. On an integer it once meant "is zero" (from the num era), which silently
         // misread a bitwise complement (`!u64(x)`) as a zero test; the constant evaluator already refused it.
@@ -103959,6 +104080,7 @@ fn primary_operand_slow(c: &mut C, expected: u64, k: u64) -> Val {
             if over.ty != NO_TYPE {
                 return over;
             }
+            operand = scalar_operand(&mut c, operand);
         }
         ot := operand.ty;
         if (c.raw == 0) && !((ot == 0) || (ty_kind(&mut c, ot) == 18)) {
@@ -104065,13 +104187,14 @@ fn primary_operand_slow(c: &mut C, expected: u64, k: u64) -> Val {
             neg_exp = expected;
         }
         c.op_borrow_rhs = 11;
-        operand := expr_expected(&mut c, 11, neg_exp);
+        mut operand := expr_expected(&mut c, 11, neg_exp);
         c.op_borrow_rhs = 0;
         // `-v` on a type with `impl ops::Neg`: the method call.
         over := unary_operator_call(&mut c, 45, val(operand.t, operand.ty));
         if over.ty != NO_TYPE {
             return over;
         }
+        operand = scalar_operand(&mut c, operand);
         if (c.lit_start == start + 1) && (c.lit_end == c.pos) && (operand.ty == 0) {
             value := c.lit_value;
             c.lit_start = start;
@@ -104108,7 +104231,10 @@ fn primary_operand_slow(c: &mut C, expected: u64, k: u64) -> Val {
             return val(slot, ot);
         }
         if ty_kind(&mut c, ot) != 18 {
-            fail(&mut c, "unary minus needs a signed integer (u64 is unsigned)");
+            if ot == 0 {
+                fail(&mut c, "unary minus needs a signed integer (u64 is unsigned)");
+            }
+            fail(&mut c, "unary minus needs a signed integer or a float");
         }
         if ty_mode(&mut c, ot) == 0 {
             fail(&mut c, "unary minus needs a signed integer");
@@ -104132,6 +104258,9 @@ fn primary_operand_slow(c: &mut C, expected: u64, k: u64) -> Val {
     if (fsp == 3) {
         c.none_start = c.pos - 1;
         c.none_end = c.pos;
+        if c.raw == 0 {
+            c.none_open.push(c.pos - 1);
+        }
         return val(imm(&mut c, 0), 0);
     }
     if ((fsp == 19) || (fsp == 20)) && is(&mut c, "(") {
@@ -105854,6 +105983,8 @@ fn vector_slice(c: &mut C, x: Val, input: u64, access: u64) -> Val {
         require_mutable_binding(&mut c, xt, 0);
     }
     guard := index_guard(&mut c, xt, ty_kind(&mut c, xty) == 27);
+    bracket := c.pos - 1;
+    mut span := []u64[0, 0, 0, 0];
     mut start := 0;
     mut full_lo := false;
     refuse_slice_colon(&mut c);
@@ -105867,6 +105998,8 @@ fn vector_slice(c: &mut C, x: Val, input: u64, access: u64) -> Val {
         c.no_range = old_nr;
         bound = adopt_unsigned_index(&mut c, bound, bstart, c.pos);
         start = bound.t;
+        span[0] = bstart;
+        span[1] = c.pos;
     }
     range_sep(&mut c);
     inclusive := eat(&mut c, "=");
@@ -105883,30 +106016,36 @@ fn vector_slice(c: &mut C, x: Val, input: u64, access: u64) -> Val {
         mut bound := expr(&mut c, 0);
         bound = adopt_unsigned_index(&mut c, bound, bstart, c.pos);
         end = bound.t;
+        span[2] = bstart;
+        span[3] = c.pos;
         if inclusive {
             end = inclusive_slice_end(&mut c, end);
         }
     }
     expect(&mut c, "]");
     index_guard_end(&mut c, guard);
-    return slice_between_mode(&mut c, xt, elem, start, end, write, full_lo && full_hi);
+    full := full_lo && full_hi;
+    proved := !full && !inclusive && pv_slice_ok(&mut c, bracket, span[0], span[1], span[2], span[3], 0);
+    return slice_between_mode(&mut c, xt, elem, start, end, write, full || proved);
 }
 // The typed slice of `xt`'s elements `start..end`, borrowing them (exclusively when `write`).
-fn slice_between(c: &mut C, xt: u64, elem: u64, start: u64, end: u64, write: bool) -> Val {
-    return slice_between_mode(&mut c, xt, elem, start, end, write, false);
+// `unchecked` when the bounds are known to be in range.
+fn slice_elem_width(c: &mut C, elem: u64) -> u64 {
+    if flat_bytes(&mut c, elem) != 0 {
+        return flat_bytes(&mut c, elem);
+    }
+    if byte_elem(&mut c, elem) {
+        return 1;
+    }
+    if narrow_code(&mut c, elem) != 0 {
+        return narrow_bytes(narrow_code(&mut c, elem));
+    }
+    return 8;
 }
 fn slice_between_mode(c: &mut C, xt: u64, elem: u64, start: u64, end: u64, write: bool, unchecked: bool) -> Val {
-    mut width := 8;
-    if byte_elem(&mut c, elem) {
-        width = 1;
-    } else if narrow_code(&mut c, elem) != 0 {
-        width = narrow_bytes(narrow_code(&mut c, elem));
-    }
-    if flat_bytes(&mut c, elem) != 0 {
-        width = flat_bytes(&mut c, elem);
-    }
     mut args := two(xt, start);
     args.push(end);
+    width := slice_elem_width(&mut c, elem);
     args.push(imm(&mut c, width));
     slicer := if unchecked { "rt_vslice_into_ok" } else { "rt_vslice_into" };
     result := view_into(&mut c, slicer.bytes(), args);
@@ -106258,6 +106397,137 @@ fn pv_index_ok(c: &mut C, bracket: u64, lo: u64, hi: u64, base: u64) -> bool {
         return vd_index(&mut c, bracket, lo, hi);
     }
     return false;
+}
+// Whether `base[lo..hi]` is in range by the facts that hold here: `lo <= hi` and `hi <= base.len()`.
+// [ll, lh) and [hl, hh) are the bounds' tokens; an empty span is an omitted bound (0, or the length).
+// The facts, the independent validation and `--verify-facts` are pv_index_ok's.
+fn pv_slice_ok(c: &mut C, bracket: u64, ll: u64, lh: u64, hl: u64, hh: u64, array: u64) -> bool {
+    if c.raw != 0 {
+        return false;
+    }
+    c.fx_verified_index = 0;
+    if c.verify_facts != 0 {
+        mode := types::replace(&mut c.verify_facts, 0);
+        proved := pv_slice_ok(&mut c, bracket, ll, lh, hl, hh, array);
+        c.verify_facts = mode;
+        c.fx_verified_index = proved.u64();
+        return false;
+    }
+    if !pv_ir_live(&c) || (bracket < 1) {
+        return false;
+    }
+    mut len := []u8();
+    if array != 0 {
+        decimal(&mut len, array);
+    } else {
+        if kind_at(&mut c, bracket - 1) != 1 {
+            return false;
+        }
+        mut first := bracket - 1;
+        while (first >= 2) && (kind_at(&mut c, first - 1) == 46) && (kind_at(&mut c, first - 2) == 1) {
+            first -= 2;
+        }
+        if first >= 1 {
+            pk := kind_at(&mut c, first - 1);
+            // `f().v[..]`, `a[j].v[..]`, `m::v[..]`: the base is no local the facts name.
+            if (pk == 46) || (pk == 260) {
+                return false;
+            }
+        }
+        if find_local(&mut c, tok_text(&mut c, first)) == 0 {
+            return false;
+        }
+        for i in first..bracket {
+            push_bytes(&mut len, if kind_at(&mut c, i) == 46 { ".".to_string().bytes().to_vec() } else { tok_text(&mut c, i) });
+        }
+        if first + 1 != bracket {
+            segs := pv_split_segs(len);
+            mut rd: u64 = 0;
+            mut rfi: u64 = 0;
+            mut rfty: u64 = 0;
+            mut rstab := false;
+            mut rtrk := false;
+            if !pv_resolve_path(&mut c, &segs, &mut rd, &mut rfi, &mut rfty, &mut rstab, &mut rtrk) {
+                return false;
+            }
+        }
+        push_bytes(&mut len, ".len");
+    }
+    if ll < lh {
+        if hl < hh {
+            return pv_bound_le(&mut c, bracket, ll, lh, hl, hh, []u8()) && pv_bound_le(&mut c, bracket, hl, hh, 0, 0, len);
+        }
+        return pv_bound_le(&mut c, bracket, ll, lh, 0, 0, len);
+    }
+    return (hl < hh) && pv_bound_le(&mut c, bracket, hl, hh, 0, 0, len);
+}
+// The bound at [xlo, xhi) is at most the one at [ylo, yhi), or the term `y` when that span is empty.
+// Each side is a name, a length or a literal, plus or minus a literal, so evaluating it writes
+// nothing and its value is the one proved: an offset below zero is read only where it cannot wrap.
+fn pv_bound_le(c: &mut C, at: u64, xlo: u64, xhi: u64, ylo: u64, yhi: u64, y: []u8) -> bool {
+    mut xo: i64 = 0;
+    mut yo: i64 = 0;
+    xt := pv_span_term_off(&mut c, xlo, xhi, &mut xo);
+    yt := if ylo < yhi { pv_span_term_off(&mut c, ylo, yhi, &mut yo) } else { y };
+    mut facts := []Atom();
+    pv_ir_read(&mut c, &mut facts);
+    if (xt.len() != 0) && (yt.len() != 0) {
+        for side in 2 {
+            term := if side == 0 { xt.clone() } else { yt.clone() };
+            off := if side == 0 { xo } else { yo };
+            if (c.has_field_pred != 0) && contains_text(term, ".") {
+                pv_field_facts(&mut c, term, &mut facts);
+            }
+            if off < 0 {
+                mut low := []u8();
+                decimal(&mut low, (0 - off).u64());
+                if !pv_u64_term(&mut c, term) || !pv_implies_c(&mut c, &facts, 1, low, term, 0) {
+                    return false;
+                }
+            }
+        }
+        mut bad := 0;
+        k := pv_k_sum(yo, 0 - xo, &mut bad);
+        // `--forge-index-facts` claims every bound, and the validator alone decides.
+        if (bad == 0) && ((c.forge_index != 0) || pv_holds_c(&mut c, &facts, 1, xt, yt, k)) {
+            c.vd_at = at;
+            vok := vd_fits(&mut c) && validate::terms_ok(&c.toks, &c.src, &c.brace_match, at, pv_vd_term(xt), 1, pv_vd_term(yt), k, false, c.contracts_mode == 0);
+            if vd_count(&mut c, 0, vok) {
+                return true;
+            }
+        }
+    }
+    // `b[i..i + n]` and other sums: the linear reading of both sides.
+    mut aux := []LinFact();
+    mut slack: u64 = 1;
+    mut xe := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+    mut ye := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+    if !pv_lin_parse(&mut c, xlo, xhi, &mut xe, &mut aux, &mut slack, 0) {
+        return false;
+    }
+    if ylo < yhi {
+        if !pv_lin_parse(&mut c, ylo, yhi, &mut ye, &mut aux, &mut slack, 0) {
+            return false;
+        }
+    } else if pv_digits(yt) {
+        ye.konst = pv_number(yt);
+    } else {
+        ye.vars.push(yt.clone());
+        ye.coefs.push(1);
+    }
+    mut ok := true;
+    goal := pv_lin_le_fact(&xe, &ye, false, &mut ok);
+    if !ok {
+        return false;
+    }
+    lins := pv_lin_copy_vec(&c.pv_lin);
+    if (c.forge_index == 0) && !pv_lin_entails(&mut c, &facts, &lins, &aux, &goal) {
+        return false;
+    }
+    c.vd_at = at;
+    lcert := types::replace(&mut c.pv_lin_cert, validate::lin_cert_empty());
+    vok := vd_fits(&mut c) && validate::bound_le_ok(&c.toks, &c.src, &c.brace_match, at, xlo, xhi, ylo, yhi, if ylo < yhi { []u8() } else { pv_vd_term(yt) }, c.contracts_mode == 0, &lcert);
+    return vd_count(&mut c, 0, vok);
 }
 // The interval reading for a vector: the index's largest value (pv_index_max) below `v.len`.
 // A prover term as the validator spells it: `v.len` stays, a name or a literal stays; anything else
@@ -106917,6 +107187,8 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
     mut full_lo := false;
     mut view_lo := 0;
     mut view_hi := 0;
+    mut end_lo := 0;
+    mut end_hi := 0;
     refuse_slice_colon(&mut c);
     if dotdot_at(&mut c) {
         start = imm(&mut c, 0);
@@ -106958,12 +107230,20 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
                 bound = adopt_unsigned_index(&mut c, bound, bstart, bend);
             }
             end = bound.t;
+            end_lo = bstart;
+            end_hi = bend;
             if inclusive {
                 end = inclusive_slice_end(&mut c, end);
             }
         }
         expect(&mut c, "]");
         index_guard_end(&mut c, guard);
+        text := (c.raw == 0) && (is_str(&mut c, x.ty) || (ty_kind(&mut c, x.ty) == 4));
+        mut in_range := full_lo && full_hi;
+        if !in_range && !text && !inclusive {
+            in_range = pv_slice_ok(&mut c, bracket, view_lo, view_hi, end_lo, end_hi, 0);
+        }
+        verified := types::replace(&mut c.fx_verified_index, 0);
         vty := intern_full(&mut c, 5, 0, write, []u64());
         slot := view_of(&mut c, x.t);
         own(&mut c, slot, vty);
@@ -106976,14 +107256,15 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
         args.push(end);
         // `s[a..b]` on text (`&str` or `string`) is a `&str`, and traps when either end splits a
         // character. A byte range is `s.bytes()[a..b]`.
-        mut slicer := if full_lo && full_hi { "rt_slice_into_ok" } else { "rt_slice_into" };
+        mut slicer := if in_range { "rt_slice_into_ok" } else { "rt_slice_into" };
         mut rvty := vty;
-        if (c.raw == 0) && (is_str(&mut c, x.ty) || (ty_kind(&mut c, x.ty) == 4)) {
+        if text {
             if !(full_lo && full_hi) {
                 slicer = "rt_str_slice_into";
             }
             rvty = str_type(&mut c, 0, []u64());
         }
+        c.fx_verified_index = verified;
         result := view_into(&mut c, slicer.bytes(), args);
         own(&mut c, result, rvty);
         view_bonds(&mut c, result, slot, write, false);
@@ -108650,7 +108931,12 @@ fn tail_open_brace(c: &mut C, p: u64) -> u64 {
             depth -= 1;
         }
         if (k == 123) && (depth == 0) {
-            return i;
+            // `match unsafe { f() } {`, `if { x } {`: this block is part of the head, not its body.
+            in_head := (i > 0) && (is_at(&mut c, i - 1, "unsafe") || is_at(&mut c, i - 1, "match") || is_at(&mut c, i - 1, "if"));
+            if !in_head {
+                return i;
+            }
+            i = block_end(&mut c, i);
         }
         i += 1;
     }
@@ -110271,8 +110557,23 @@ fn chained_field_assignment_ahead(c: &mut C) -> bool {
     chain := assign_chain(&mut c);
     return (chain[0] != 0) && (chain[3] != 0);
 }
+// An operand read through a reference to a number or bool, as `a + b` reads both its sides.
+fn scalar_operand(c: &mut C, v: Val) -> Val {
+    if (c.raw != 0) || (v.ty == NO_TYPE) || (ty_kind(&mut c, v.ty) != 7) {
+        return v;
+    }
+    mut inner := ty_arg(&mut c, v.ty);
+    while ty_kind(&mut c, inner) == 7 {
+        inner = ty_arg(&mut c, inner);
+    }
+    if integer(&mut c, inner) || is_float(&mut c, inner) || is_bool(&mut c, inner) {
+        return deref(&mut c, v);
+    }
+    return v;
+}
 // Combines an old numeric value with an operand for a compound assignment of type ty.
-fn compound_value(c: &mut C, op: u64, old: u64, v: Val, ty: u64, at: u64) -> Val {
+fn compound_value(c: &mut C, op: u64, old: u64, v0: Val, ty: u64, at: u64) -> Val {
+    v := scalar_operand(&mut c, v0);
     if (c.raw == 0) && is_float(&mut c, ty) {
         require_type(&mut c, v.ty, ty);
         if (op != 43) && (op != 45) && (op != 42) && (op != 47) {
@@ -110400,7 +110701,15 @@ fn map_index_assignment(c: &mut C) {
     is_str_append_rhs := (operator == 262) && (ty_kind(&mut c, valuety) == 4);
     is_num_rhs := integer(&mut c, valuety) || is_float(&mut c, valuety);
     is_user_op_rhs := (operator != 61) && !is_str_append_rhs && !is_num_rhs;
-    value := if is_str_append_rhs || is_user_op_rhs { expr_expected(&mut c, 0, NO_TYPE) } else { context_value(&mut c, valuety) };
+    value := if is_str_append_rhs || is_user_op_rhs {
+        expr_expected(&mut c, 0, NO_TYPE)
+    } else if operator != 61 {
+        rhs_at := c.pos;
+        rhs := expr_expected(&mut c, 0, valuety);
+        adopt_value(&mut c, scalar_operand(&mut c, rhs), rhs_at, c.pos, valuety)
+    } else {
+        context_value(&mut c, valuety)
+    };
     expect(&mut c, ";");
     temp_end := c.resources.len();
     mut held := if is_str_append_rhs { value } else { move_value(&mut c, value) };
@@ -114076,6 +114385,7 @@ fn return_exit(c: &mut C, how: u64) {
         if c.some_discover != 0 {
             mut rty := v.ty;
             if (c.none_start == rstart) && (c.none_end == rend) && is_option_storage(&mut c, expected_result) {
+                none_settle(&mut c, rend - 1);
                 rty = expected_result;
             } else if is_result_union(&mut c, expected_result) && !is_result_union(&mut c, rty) {
                 rty = inject_some_result(&mut c, expected_result, rty);
@@ -117072,6 +117382,9 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
         v = expr_expected(&mut c, 0, expected);
         vend = c.pos;
     }
+    if operator != 61 {
+        v = scalar_operand(&mut c, v);
+    }
     expect(&mut c, ";");
     after_semi := c.pos;
     c.pos = vstart;
@@ -117726,7 +118039,9 @@ fn stmt(c: &mut C) {
         }
     }
     mark := c.resources.len();
+    none_mark := c.none_open.len();
     statement(&mut c);
+    none_untyped(&mut c, none_mark);
     expire_locals(&mut c);
     mut i := c.resources.len();
     while mark < i {
@@ -127560,6 +127875,7 @@ pub fn run_compiler() -> u64 {
         input_regions: []u64(),
         none_start: 0,
         none_end: 0,
+        none_open: []u64(),
         deny_ambient: 0,
         forbid_ambient: 0,
         host_optin: 0,

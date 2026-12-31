@@ -136,7 +136,7 @@ and subexpressions do not get the outer environment.
 ## Interface for new facts
 
 A new prover fact that removes a check calls the validator at its removal site: `validate::index_ok`
-for an index, `validate::lanes_ok` for a SIMD range, `validate::arith_ok` for an operation,
+for an index, `validate::terms_ok` or `validate::bound_le_ok` for each bound of a slice, `validate::lanes_ok` for a SIMD range, `validate::arith_ok` for an operation,
 `validate::vlin_call_ok` for a linear call-site `requires` check, `validate::float_cast_ok` /
 `validate::float_cmp_ok` for clamped/finite float proofs, and `validate::terms_ok` for a relation
 between named terms. Count the call with `vd_count` and take the removal only if it returns true.

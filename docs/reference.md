@@ -212,9 +212,10 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
   - `string` is an owned heap-allocated UTF-8 buffer (`s += t` appends).
   - Text has byte length (`s.len()`) and no integer subscript (`s[i]` is rejected). Use
     `s.bytes()[i]`, `s.chars()`, or `s.char_indices()`. Slicing `s[a..b]` traps unless both ends
-    fall on UTF-8 character boundaries; `s.get(a..b)` returns `(&str)?`. On byte sequences
-    (`&[u8]`, `&mut [u8]`, `[]u8`), `b.get(a..b)` returns `(&[u8])?` and `b.get_mut(a..b)` returns
-    `(&mut [u8])?` without trapping (`b.get(i)` / `b.get_mut(i)` remain single-byte accessors).
+    fall on UTF-8 character boundaries; `s.get(a..b)` returns `(&str)?`. On every
+    vector and slice (`[]T`, `&[T]`, bytes included), `v.get(a..b)` returns `(&[T])?` and
+    `v.get_mut(a..b)` returns `(&mut [T])?` without trapping (`v.get(i)` / `v.get_mut(i)` remain
+    single-element accessors).
     Generic slice methods do not apply to text. For example, `s.bytes().get(i)`
     borrows one byte, not a character. Explicit `impl [u8]` APIs still accept text.
   - Common `&str` and `&[u8]` methods resolve automatically without `use strings;`:
@@ -1010,7 +1011,8 @@ fn main() {
 
 ### Types
 
-- **Optional:** `T?`, with constructors `Some(value)` and `None`. Group an optional reference
+- **Optional:** `T?`, with constructors `Some(value)` and `None`. `None` needs a context that names its
+  type (`x: u64? = None`, a parameter, a result, another branch); `x := None` is an error. Group an optional reference
   `(&T)?` or box `(Box<T>)?` to distinguish it from a reference `&(T?)` or box `Box<T?>` holding an
   optional. Nest optionals as `(T?)?`. Ungrouped `&T?`, `*T?`, and `T??` are errors,
   including mutable and named borrows (`(*T)?` is an optional raw pointer; `*(T?)` is a pointer
@@ -1231,7 +1233,7 @@ not the source of the fact. The named caps close under these implication rules:
 | Attribute | Proved property |
 |---|---|
 | `$no_alloc` | No heap allocation anywhere in the reachable call graph (including drops). `assert(cond)`, `.expect("reason")`, `panic()`/`todo()`/`unreachable()`, and string-literal `panic("reason")` keep their text in read-only data and allocate nothing; dynamic `panic(f"...")` allocates and is rejected (`E6221`). |
-| `$no_panic` | No remaining runtime check that can trap (arithmetic must be proved in range or use `wrap_*`; for an integer-backed `enum E: uN` / `iN`, matching a locally validated immutable value from `E::from_uN` / `from_iN` — unwrapped with `??`, `?`, `.ok_or(...)`/`.ok_or_else(...)` + `?`/`??`/`match`, `if Some(m) :=`, `Some(m) := ... else`, or `match` — or a variant literal needs no `_` arm, whereas matching a value of unknown origin such as a parameter, mutable local, field, or FFI return needs its last named arm replaced with `_` or an untyped enum to avoid the defensive `rt_abort` guard; see §Enums). |
+| `$no_panic` | No remaining runtime check that can trap (arithmetic must be proved in range or use `wrap_*`; `v[a..b]` on a vector, slice, array or bytes needs `a <= b && b <= v.len()` proved, or `v.get(a..b)`, while slicing text always checks its character boundaries; for an integer-backed `enum E: uN` / `iN`, matching a locally validated immutable value from `E::from_uN` / `from_iN` — unwrapped with `??`, `?`, `.ok_or(...)`/`.ok_or_else(...)` + `?`/`??`/`match`, `if Some(m) :=`, `Some(m) := ... else`, or `match` — or a variant literal needs no `_` arm, whereas matching a value of unknown origin such as a parameter, mutable local, field, or FFI return needs its last named arm replaced with `_` or an untyped enum to avoid the defensive `rt_abort` guard; see §Enums). |
 | `$no_block` | No blocking wait (locks that can park, sleep, channel waits, file/socket I/O, joins, or foreign calls not claimed `$no_block`). Does not imply `$no_alloc` or `$no_suspend`. |
 | `$no_suspend` | Never suspends a green task (rules out `host::yield_now()` as well as blocking waits). Suspension is also inferred automatically for thread-affinity checks (E6139). |
 | `$deterministic` | No ambient host inputs, clocks, randomness, synchronization, or uncanonicalized NaN bit inspection; opt-in deterministic `pool` operations are verified inside. |

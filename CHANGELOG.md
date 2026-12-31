@@ -1,5 +1,17 @@
 ## Unreleased
 
+- **Language-review fixes (inference, references, provable slices):**
+  - **Breaking:** a `None` that nothing gives an optional type is an error ("`None` needs an expected optional type"). It was typed `u64` 0, so `x := None; f(x)` passed `Some(0)` to a `u64?` parameter. Write `x: u64? = None`.
+  - A tuple, generic struct or generic enum value written without a type is no longer checked against the enclosing function's or closure's result type: `(l, r) := ("x", "yy")` works in a function returning `(u64, u64)`. The result type still settles literals and empty vectors in a value that is returned later.
+  - `println` and f-strings print vectors whose elements are optionals or tuples without the program importing `debug`.
+  - `t += x`, `-x`, `!x` and `~x` read a number or bool through a reference, as binary operators already did. `x.method()` works on a returned or computed number, bool or char.
+  - Closures capture a name written right after `..` (`v[..n]`, `0..n`), which was reported undefined.
+  - `match { .. } { .. }`, `match unsafe { .. } { .. }` and the same `if` heads work as a body's last expression.
+  - `v.get(a..b)` and `v.get_mut(a..b)` accept every element type, not only bytes.
+  - `$no_panic` accepts `v[a..b]`, `v[a..]`, `v[..b]` and `split_at_mut` where the bounds are proved, and `v.get(a..b)` always. A proved slice has no runtime check; each bound is confirmed by the independent validator (`validate::terms_ok`, `validate::bound_le_ok`), and `--verify-facts` keeps the check. An unproved slice names the condition to add.
+  - `iter()` over a vector or slice, with `rev`, `skip`, `map`, `filter`, `zip`, `fold`, `any`, `count`, `windows` and `chunks`, can run in `$no_panic` code. `iter_mut()` still cannot; loop over the `&mut` slice instead.
+  - Added 57 cases (`rf-*`) to `tests/native-cases.json` and 14 forged-proof attacks (`atk_rf_slice_*`).
+
 - **Memory-safety fix, stored borrows, lifetime outlives, & composition regularity (Review `01a2c8cb` fixes):**
   - **P0 generic coercion memory-safety fix (`compiler/native.grl`):**
     - Applied `adopt_value` + `require_type` on generic struct literal fields (inferred & explicit type args, `@for` fields, defaults, struct update syntax) and generic enum variant payloads as soon as type parameters resolve, closing a safe-code arbitrary read/write hole where `&[N]T`/`&mut [N]T`/`&[]T`/`&mut []T` pointers were stored without fat-slice header coercion.
