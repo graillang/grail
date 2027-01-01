@@ -188,7 +188,7 @@ struct ParseError {
 
 fn digit(b: u8, line: u64) -> ParseError!u64 {
     if (b < b'0') || (b > b'9') {
-        return ParseError { line, message: f"not a digit: {b}" };
+        return Err(ParseError { line, message: f"not a digit: {b}" });
     }
     (b - b'0').u64()
 }

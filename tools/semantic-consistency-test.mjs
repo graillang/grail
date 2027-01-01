@@ -147,7 +147,7 @@ use iter;
 use bump;
 
 fn wrap<E, T>(x: T) -> E!T { x }
-fn fail_of<E, T>(e: E) -> E!T { e }
+fn fail_of<E, T>(e: E) -> E!T { Err(e) }
 fn inspect<E, T>(r: E!T) -> u64 {
     match r {
         Ok(_) => 10,

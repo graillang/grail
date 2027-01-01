@@ -57,6 +57,15 @@ python3 tools/migrate-p3.py src/
 | **S13** | `Point { x, y } := p;` | `{ x, y } := p;` (optional shorthand) | Struct name may be omitted in any pattern whose type is known. |
 | **S16** | Manual slice indexing / `match` guards | `[first, ..rest]`, `10..`, `..5`, `Some(n) as whole` | Works uniformly across `match`, `if`, `while`, `:= else`, `for`, `:=`, and parameters. |
 
+## Explicit `Err(...)`
+
+Every failure is written `Err(value)`; a bare one (`return ParseError::Empty;`) is refused. The compiler
+knows which values are failures, so it drives the rewrite. Run it once for each program, test and target:
+
+```sh
+bun tools/migrate-err.mjs path/to/app -- grail check --no-cache src/main.grl
+```
+
 ## Phase 4 Operator Signatures (P4.2)
 
 All operator interfaces in `lib/ops.grl` (`Add`, `Sub`, `Mul`, `Div`, `Rem`, `BitAnd`, `BitOr`,

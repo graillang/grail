@@ -234,9 +234,9 @@ fn ready(fd: u64, events: u64, deadline_ns: u64) -> io::Error!() {
         return ();
     }
     if code == 3 {
-        return failure(ETIMEDOUT);
+        return Err(failure(ETIMEDOUT));
     }
-    failure(ECANCELED)
+    Err(failure(ECANCELED))
 }
 
 // Whether the task's scopes stopped its last wait (a cancellation, a scope's deadline): the answer
@@ -319,12 +319,12 @@ fn address_of(fd: u64, peer: bool) -> ip::Ip? {
 // A refusal or a timeout is an `io::Error`.
 pub fn connect(addr: &ip::Ip, port: u64, timeout_ms: u64) -> io::Error!Stream {
     if port > 65535 {
-        return failure(EINVAL);
+        return Err(failure(EINVAL));
     }
     family := addr.family();
     fd := open_socket(family, SOCK_STREAM);
     if fd < 0 {
-        return failure(errno_now());
+        return Err(failure(errno_now()));
     }
     target := encode(addr, port);
     mut rc: i32 = 0;
@@ -338,22 +338,22 @@ pub fn connect(addr: &ip::Ip, port: u64, timeout_ms: u64) -> io::Error!Stream {
             match ready(fd.u64(), WRITABLE, deadline_after(timeout_ms)) {
                 Err(e) => {
                     host::close(fd.u64());
-                    return e;
+                    return Err(e);
                 },
                 _ => {}
             }
             pending := pending_error(fd.u64());
             if pending != 0 {
                 host::close(fd.u64());
-                return failure(pending.u64());
+                return Err(failure(pending.u64()));
             }
             if !connected(fd.u64()) {
                 host::close(fd.u64());
-                return failure(ENOTCONN);
+                return Err(failure(ENOTCONN));
             }
         } else {
             host::close(fd.u64());
-            return failure(errno);
+            return Err(failure(errno));
         }
     }
     Stream { fd: fd.u64() }
@@ -365,12 +365,12 @@ pub fn connect(addr: &ip::Ip, port: u64, timeout_ms: u64) -> io::Error!Stream {
 // dual-stack listener refuses it and accepts IPv4 peers as `::ffff:a.b.c.d`.
 pub fn bind(addr: &ip::Ip, port: u64, v6_only: bool) -> io::Error!Listener {
     if port > 65535 {
-        return failure(EINVAL);
+        return Err(failure(EINVAL));
     }
     family := addr.family();
     fd := open_socket(family, SOCK_STREAM);
     if fd < 0 {
-        return failure(errno_now());
+        return Err(failure(errno_now()));
     }
     set_int_option(fd.u64(), SOL_SOCKET, SO_REUSEADDR, 1);
     mut only := if v6_only { 1 } else { 0 };
@@ -378,7 +378,7 @@ pub fn bind(addr: &ip::Ip, port: u64, v6_only: bool) -> io::Error!Listener {
         if !set_int_option(fd.u64(), IPPROTO_IPV6, IPV6_V6ONLY, only) {
             errno := errno_now();
             host::close(fd.u64());
-            return failure(errno);
+            return Err(failure(errno));
         }
     } else {
         // An IPv4 listener is single-stack by construction.
@@ -392,7 +392,7 @@ pub fn bind(addr: &ip::Ip, port: u64, v6_only: bool) -> io::Error!Listener {
     if rc != 0 {
         errno := errno_now();
         host::close(fd.u64());
-        return failure(errno);
+        return Err(failure(errno));
     }
     mut listening: i32 = 0;
     unsafe {
@@ -401,7 +401,7 @@ pub fn bind(addr: &ip::Ip, port: u64, v6_only: bool) -> io::Error!Listener {
     if listening != 0 {
         errno := errno_now();
         host::close(fd.u64());
-        return failure(errno);
+        return Err(failure(errno));
     }
     Listener { fd: fd.u64(), family, v6_only: only }
 }
@@ -422,7 +422,7 @@ pub fn bound_datagram(addr: &ip::Ip, port: u64, v6_only: bool) -> io::Error!Data
     if rc != 0 {
         errno := errno_now();
         opened.close().ignore();
-        return failure(errno);
+        return Err(failure(errno));
     }
     opened
 }
@@ -431,7 +431,7 @@ pub fn bound_datagram(addr: &ip::Ip, port: u64, v6_only: bool) -> io::Error!Data
 pub fn datagram(family: u64) -> io::Error!Datagram {
     fd := open_socket(family, SOCK_DGRAM);
     if fd < 0 {
-        return failure(errno_now());
+        return Err(failure(errno_now()));
     }
     Datagram { fd: fd.u64() }
 }
@@ -460,7 +460,7 @@ impl Stream {
                 continue;
             }
             if errno != EAGAIN {
-                return failure(errno);
+                return Err(failure(errno));
             }
             ready(self.fd, READABLE, deadline)?;
         }
@@ -476,11 +476,11 @@ impl Stream {
             match self.read(&mut chunk, timeout_ms) {
                 Err(e) => {
                     if Some(stop) := scope_stop() {
-                        return stop;
+                        return Err(stop);
                     }
                     match e {
                         .TimedOut => { return out; }, // this call's own timeout: the end it documents
-                        _ => { return e; },
+                        _ => { return Err(e); },
                     }
                 },
                 Ok(got) => {
@@ -502,7 +502,7 @@ impl Stream {
         written := host::write_fd(self.fd, data);
         if written != length {
             if Some(stop) := scope_stop() {
-                return stop;
+                return Err(stop);
             }
             return false;
         }
@@ -527,7 +527,7 @@ impl Stream {
             }
             if n == 0 {
                 if Some(stop) := scope_stop() {
-                    return stop;
+                    return Err(stop);
                 }
                 return false;
             }
@@ -541,11 +541,11 @@ impl Stream {
             }
             if (errno == EPIPE) || (errno == ECONNRESET) || (errno == ENOTCONN) {
                 if Some(stop) := scope_stop() {
-                    return stop;
+                    return Err(stop);
                 }
                 return false;
             }
-            return failure(errno);
+            return Err(failure(errno));
         }
         true
     }
@@ -594,7 +594,7 @@ impl io::Read for Stream {
                 continue;
             }
             if errno != EAGAIN {
-                return failure(errno);
+                return Err(failure(errno));
             }
             ready(self.fd, READABLE, 0)?;
         }
@@ -609,7 +609,7 @@ impl io::Write for Stream {
         written := host::write_fd(self.fd, data);
         if written == 0 {
             if Some(stop) := scope_stop() {
-                return stop;
+                return Err(stop);
             }
         }
         written
@@ -622,9 +622,9 @@ impl io::Write for Stream {
             n := self.write(rest)?;
             if n == 0 {
                 if Some(stop) := scope_stop() {
-                    return stop;
+                    return Err(stop);
                 }
-                return io::Error::ShortWrite(sent);
+                return Err(io::Error::ShortWrite(sent));
             }
             sent = sent.saturating_add(n);
         }
@@ -688,7 +688,7 @@ impl Listener {
                 continue;
             }
             if errno != EAGAIN {
-                return failure(errno);
+                return Err(failure(errno));
             }
             ready(self.fd, READABLE, deadline)?;
         }
@@ -704,7 +704,7 @@ impl Listener {
         if rc != 0 {
             errno := errno_now();
             if errno != ENOTCONN {
-                return failure(errno);
+                return Err(failure(errno));
             }
         }
         ()
@@ -777,16 +777,16 @@ impl Datagram {
                 continue;
             }
             if errno != EAGAIN {
-                return failure(errno);
+                return Err(failure(errno));
             }
             match ready(self.fd, READABLE, deadline) {
                 Err(e) => {
                     if Some(stop) := scope_stop() {
-                        return stop;
+                        return Err(stop);
                     }
                     match e {
                         .TimedOut => { return nothing; },
-                        _ => { return e; },
+                        _ => { return Err(e); },
                     }
                 },
                 _ => {}
@@ -823,7 +823,7 @@ impl Datagram {
 fn close_fd(fd: u64) -> io::Error!() {
     code := host::close(fd);
     if code != 0 {
-        return failure(code);
+        return Err(failure(code));
     }
     ()
 }

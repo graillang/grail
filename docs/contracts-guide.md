@@ -148,7 +148,7 @@ counter is visible in source.
 
 - **`$no_panic`** guarantees no path inside the function can trap on overflow, division by zero,
   float conversion, or out-of-bounds indexing.
-- **`$strict`** (on functions or methods, or `--strict-refinements` globally) turns any unproved
+- **`$strict`** ([experimental](stability.md#experimental); on functions or methods, or `--strict-refinements` globally) turns any unproved
   `requires` call obligation into a compile error instead of a runtime check. Proved entry points
   (`.proved`) carry the callee's effects across `.iface` boundaries.
 - **Independent IR validator (`compiler/validate.grl`, always on):** Every compile independently

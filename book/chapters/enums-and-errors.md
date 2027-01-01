@@ -120,7 +120,7 @@ struct ParseError {
 }
 fn parse(flag: u64) -> ParseError!u64 {
     if flag == 0 {
-        return ParseError { message: "missing" };
+        return Err(ParseError { message: "missing" });
     }
     42
 }
@@ -203,7 +203,7 @@ $derive(Error)
 enum InputError { Empty }
 
 fn parse(text: &str) -> InputError!u64 {
-    if text.len() == 0 { return InputError::Empty; }
+    if text.len() == 0 { return Err(InputError::Empty); }
     text.len()
 }
 
@@ -217,7 +217,7 @@ fn main() -> !() {
 message. The `?` returns that error from `main`, which reports it to stderr and exits with
 nonzero status. With no extra message, `parse(text)?` also works: `?` erases the typed error
 when the enclosing function returns `!T`. An existing `error` passes through unchanged.
-Use `return error("missing input");` when no caller needs a typed payload.
+Use `return Err(error("missing input"));` when no caller needs a typed payload.
 
 To recover from a known cause, match `Err(e: InputError)` before `Err(other: error)` (with `Ok(v)` for success). The original type
 survives context. Handle or forward `other` even if today only one type can fail. To guarantee

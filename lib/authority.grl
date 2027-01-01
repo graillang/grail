@@ -133,7 +133,7 @@ pub $linear struct WriteFile {
 
 fn checked_root(root: &[u8]) -> Error![]u8 {
     if root.is_empty() {
-        return Error::EmptyRoot;
+        return Err(Error::EmptyRoot);
     }
     normalize(root)
 }
@@ -141,7 +141,7 @@ fn checked_root(root: &[u8]) -> Error![]u8 {
 // What a host call answered, or the failure it carries.
 fn host_answer(answer: u64) -> Error!u64 {
     if Some(code) := io::errno_of(answer) {
-        return Error::Io(io::from_errno(code));
+        return Err(Error::Io(io::from_errno(code)));
     }
     answer
 }
@@ -150,14 +150,14 @@ fn dir_read_file(root: &[u8], path: &[u8]) -> Error![]u8 {
     resolved := resolve_checked(root, path)?;
     match fs::read(&resolved) {
         Ok(data) => data,
-        Err(e) => Error::Io(e.kind),
+        Err(e) => Err(Error::Io(e.kind)),
     }
 }
 
 fn dir_write_file(root: &[u8], path: &[u8], data: &[u8]) -> Error!() {
     resolved := resolve_checked(root, path)?;
     match fs::write(&resolved, data) {
-        Err(e) => Error::Io(e.kind),
+        Err(e) => Err(Error::Io(e.kind)),
         _ => (),
     }
 }
@@ -176,7 +176,7 @@ fn dir_mkdir(root: &[u8], path: &[u8]) -> Error!() {
     resolved := resolve_checked(root, path)?;
     match host::create_dir(&resolved) {
         0 => (),
-        errno => Error::Io(io::from_errno(errno)),
+        errno => Err(Error::Io(io::from_errno(errno))),
     }
 }
 
@@ -184,7 +184,7 @@ fn dir_remove_file(root: &[u8], path: &[u8]) -> Error!() {
     resolved := resolve_checked(root, path)?;
     match host::remove(&resolved, 0) {
         0 => (),
-        errno => Error::Io(io::from_errno(errno)),
+        errno => Err(Error::Io(io::from_errno(errno))),
     }
 }
 
@@ -204,7 +204,7 @@ fn read_chunk_fd(fd: u64, max: u64) -> Error![]u8 {
     chunk := host::read_fd(fd, max);
     if (chunk.len() == 0) && (max != 0) {
         if Some(e) := io::last_error() {
-            return Error::Io(e);
+            return Err(Error::Io(e));
         }
     }
     chunk
@@ -214,7 +214,7 @@ fn read_chunk_fd(fd: u64, max: u64) -> Error![]u8 {
 fn filled(count: u64) -> Error!u64 {
     if count == 0 {
         if Some(e) := io::last_error() {
-            return Error::Io(e);
+            return Err(Error::Io(e));
         }
     }
     count
@@ -226,7 +226,7 @@ fn read_all_fd(fd: u64) -> Error![]u8 {
         chunk := host::read_fd(fd, 65536);
         if chunk.len() == 0 {
             if Some(e) := io::last_error() {
-                return Error::Io(e);
+                return Err(Error::Io(e));
             }
             break;
         }
@@ -241,9 +241,9 @@ fn write_all_fd(fd: u64, data: &[u8]) -> Error!() {
     written := host::write_fd(fd, data);
     if written != data.len() {
         if Some(e) := io::last_error() {
-            return Error::Io(e);
+            return Err(Error::Io(e));
         }
-        return Error::Io(io::Error::ShortWrite(written));
+        return Err(Error::Io(io::Error::ShortWrite(written)));
     }
     ()
 }
@@ -469,7 +469,7 @@ impl ReadFile {
             ReadFile { fd } => {
                 match host::close(fd) {
                     0 => (),
-                    errno => Error::Io(io::from_errno(errno)),
+                    errno => Err(Error::Io(io::from_errno(errno))),
                 }
             }
         }
@@ -484,14 +484,14 @@ impl WriteFile {
     pub fn sync_data(&mut self) -> Error!() {
         match host::sync_fd(self.fd, 1) {
             0 => (),
-            errno => Error::Io(io::from_errno(errno)),
+            errno => Err(Error::Io(io::from_errno(errno))),
         }
     }
 
     pub fn sync_all(&mut self) -> Error!() {
         match host::sync_fd(self.fd, 0) {
             0 => (),
-            errno => Error::Io(io::from_errno(errno)),
+            errno => Err(Error::Io(io::from_errno(errno))),
         }
     }
 
@@ -500,7 +500,7 @@ impl WriteFile {
             WriteFile { fd } => {
                 match host::close(fd) {
                     0 => (),
-                    errno => Error::Io(io::from_errno(errno)),
+                    errno => Err(Error::Io(io::from_errno(errno))),
                 }
             }
         }
@@ -707,7 +707,7 @@ impl MemFs {
     pub fn read_file(&self, path: &str) -> Error![]u8 {
         match self.files.get(path) {
             Some(data) => data.clone(),
-            None => Error::Io(io::Error::NotFound),
+            None => Err(Error::Io(io::Error::NotFound)),
         }
     }
 
@@ -718,7 +718,7 @@ impl MemFs {
     pub fn remove_file(&mut self, path: &str) -> Error!() {
         match self.files.remove(path) {
             Some(_) => (),
-            None => return Error::Io(io::Error::NotFound),
+            None => return Err(Error::Io(io::Error::NotFound)),
         }
     }
 }
@@ -877,13 +877,13 @@ impl Net {
                     return one;
                 },
                 .V6(_) => {
-                    return Error::Io(io::Error::NotFound);
+                    return Err(Error::Io(io::Error::NotFound));
                 }
             }
         }
         servers := dns_servers();
         if servers.len() == 0 {
-            return Error::Io(io::Error::NotFound);
+            return Err(Error::Io(io::Error::NotFound));
         }
         mut last: Error = Error::Io(io::Error::NotFound);
         mut tried: u64 = 0;
@@ -894,7 +894,7 @@ impl Net {
             query := match dns::encode_query(id, name, dns::TYPE_A) {
                 Some(q) => q,
                 None => {
-                    return Error::Io(io::Error::Other(0));
+                    return Err(Error::Io(io::Error::Other(0)));
                 }
             };
             reply := match dns_ask(self, server, &query) {
@@ -916,7 +916,7 @@ impl Net {
                 continue;
             }
             if parsed.rcode == 3 {
-                return Error::Io(io::Error::NotFound);
+                return Err(Error::Io(io::Error::NotFound));
             }
             if parsed.rcode != 0 {
                 last = Error::Io(io::Error::Other(parsed.rcode));
@@ -937,7 +937,7 @@ impl Net {
             }
             return out;
         }
-        last
+        Err(last)
     }
 
     // Connects to `name` on `port`, resolving the name through `resolve` and trying each address
@@ -945,7 +945,7 @@ impl Net {
     pub fn connect_host(&self, name: &[u8], port: u64) -> Error!Socket {
         hosts := self.resolve(name)?;
         if hosts.len() == 0 {
-            return Error::Io(io::Error::NotFound);
+            return Err(Error::Io(io::Error::NotFound));
         }
         mut last: Error = Error::Io(io::Error::NotFound);
         mut i: u64 = 0;
@@ -961,7 +961,7 @@ impl Net {
                 }
             }
         }
-        last
+        Err(last)
     }
 }
 
@@ -992,7 +992,7 @@ fn dns_ask(net: &Net, server: &ip::Ip, query: &[u8]) -> Error![]u8 {
     sock := match net.connect(text.bytes(), 53) {
         Ok(s) => s,
         Err(e) => {
-            return e;
+            return Err(e);
         }
     };
     mut body := []u8();
@@ -1009,18 +1009,18 @@ fn dns_ask(net: &Net, server: &ip::Ip, query: &[u8]) -> Error![]u8 {
             n := match sock.write(&framed[sent..]) {
                 Ok(k) => k,
                 Err(e) => {
-                    return e;
+                    return Err(e);
                 }
             };
             if n == 0 {
-                return Error::Io(io::Error::Other(0));
+                return Err(Error::Io(io::Error::Other(0)));
             }
             sent += n;
         }
         head := socket_read_exact(&sock, 2)?;
         length := (head[0].u64() << 8) | head[1].u64();
         if length == 0 {
-            return Error::Io(io::Error::Other(0));
+            return Err(Error::Io(io::Error::Other(0)));
         }
         body = socket_read_exact(&sock, length)?;
     }
@@ -1028,7 +1028,7 @@ fn dns_ask(net: &Net, server: &ip::Ip, query: &[u8]) -> Error![]u8 {
     match closed {
         Ok(_) => (),
         Err(e) => {
-            return e;
+            return Err(e);
         }
     }
     body
@@ -1040,7 +1040,7 @@ fn socket_read_exact(sock: &Socket, count: u64) -> Error![]u8 {
     while out.len() < count {
         chunk := sock.read(count - out.len())?;
         if chunk.len() == 0 {
-            return Error::Io(io::Error::Other(0));
+            return Err(Error::Io(io::Error::Other(0)));
         }
         for b in chunk {
             out.push(b);
@@ -1076,14 +1076,14 @@ pub $linear struct Socket {
 impl Listener {
     pub fn port(&self) -> Error!u64 {
         if host::is_socket_fd(self.fd) == 0 {
-            return Error::Denied;
+            return Err(Error::Denied);
         }
         host_answer(host::tcp_port(self.fd))
     }
 
     pub fn accept(&self) -> Error!Socket {
         if host::is_socket_fd(self.fd) == 0 {
-            return Error::Denied;
+            return Err(Error::Denied);
         }
         Socket { fd: host_answer(host::tcp_accept(self.fd))? }
     }
@@ -1098,12 +1098,12 @@ impl Listener {
 impl Socket {
     pub fn read(&self, max: u64) -> Error![]u8 {
         if host::is_socket_fd(self.fd) == 0 {
-            return Error::Denied;
+            return Err(Error::Denied);
         }
         data := host::read_fd(self.fd, max);
         if (data.len() == 0) && (max != 0) {
             if Some(e) := io::last_error() {
-                return Error::Io(e);
+                return Err(Error::Io(e));
             }
         }
         data
@@ -1111,12 +1111,12 @@ impl Socket {
 
     pub fn write(&self, data: &[u8]) -> Error!u64 {
         if host::is_socket_fd(self.fd) == 0 {
-            return Error::Denied;
+            return Err(Error::Denied);
         }
         written := host::write_fd(self.fd, data);
         if written != data.len() {
             if Some(e) := io::last_error() {
-                return Error::Io(e);
+                return Err(Error::Io(e));
             }
         }
         written
@@ -1131,11 +1131,11 @@ impl Socket {
 
 fn close_socket(fd: u64) -> Error!() {
     if host::is_socket_fd(fd) == 0 {
-        return Error::Denied;
+        return Err(Error::Denied);
     }
     match host::close(fd) {
         0 => (),
-        errno => Error::Io(io::from_errno(errno)),
+        errno => Err(Error::Io(io::from_errno(errno))),
     }
 }
 
@@ -1204,14 +1204,14 @@ pub fn normalize(path: &[u8]) -> Error![]u8 {
         mut end := i;
         while (end < path.len()) && !separator(path[end]) {
             if path[end] == 0 {
-                return Error::Denied;
+                return Err(Error::Denied);
             }
             end += 1;
         }
         part := path[i..end];
         if part == b".." {
             if starts.len() <= floor {
-                return Error::Denied;
+                return Err(Error::Denied);
             }
             out.truncate(starts.pop().expect("starts is longer than floor"));
             // Drop the separator that introduced the removed component, keeping a root "/".
@@ -1258,12 +1258,12 @@ pub fn resolve(root: &[u8], path: &[u8]) -> Error![]u8 {
     p := normalize(path)?;
     if !absolute_path(path) {
         if absolute_path(&p) {
-            return Error::Denied;
+            return Err(Error::Denied);
         }
         return join(&r, &p);
     }
     if !absolute_path(root) || !under(&r, &p) {
-        return Error::Denied;
+        return Err(Error::Denied);
     }
     p
 }
@@ -1283,7 +1283,7 @@ fn reject_symlinks(resolved: &[u8]) -> Error!() {
         match fs::symlink_metadata(prefix) {
             Ok(md) => {
                 if md.is_symlink() {
-                    return Error::Denied;
+                    return Err(Error::Denied);
                 }
             },
             Err(_) => {},

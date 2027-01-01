@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **Breaking: a failure is always written `Err(value)`:**
+  - `return ParseError::Empty;`, `return error("reason");` and a bare error as a tail or element are refused in every `E!T` and `!T`, naming the fix. Before, only strings, integers, tuples and other unnamed error types needed `Err(...)`. Successes stay bare (`return n;`), as do `Some` values.
+  - `bun tools/migrate-err.mjs ROOT -- grail check --no-cache FILE` rewrites a program. The compiler reports every place (`GRAIL_ERR_FIXES=DIR`), so nothing is guessed. The compiler, library, tests, book and examples are migrated.
+  - `Err(...)` and `Ok(...)` work in a module that declares a type named `Err` or `Ok`.
+  - `return Err(e)` runs every `errdefer` as a known failure and `return Ok(v)` runs none, so an `errdefer` may move a value at either.
+- **`ensures`, `$strict` and `$deterministic` are experimental** (`docs/stability.md`): they work as before but are outside the `1.0` compatibility guarantee. `requires` and the other effects stay in it.
+
 - **Language-review fixes (inference, references, provable slices):**
   - **Breaking:** a `None` that nothing gives an optional type is an error ("`None` needs an expected optional type"). It was typed `u64` 0, so `x := None; f(x)` passed `Some(0)` to a `u64?` parameter. Write `x: u64? = None`.
   - A tuple, generic struct or generic enum value written without a type is no longer checked against the enclosing function's or closure's result type: `(l, r) := ("x", "yy")` works in a function returning `(u64, u64)`. The result type still settles literals and empty vectors in a value that is returned later.

@@ -86392,6 +86392,43 @@ fn none_untyped(c: &mut C, mark: u64) {
     }
     c.none_open.truncate(mark);
 }
+// A failure is always written `Err(value)`; only a success may be written bare. Under
+// `GRAIL_ERR_FIXES=DIR` (tools/migrate-err.mjs) each bare failure is recorded instead of refused: one
+// file per site, named by its content, so parallel workers and repeated instances do not clash.
+fn bare_error(c: &mut C, err: u64, expected: u64, start: u64, end: u64) {
+    if start == end {
+        // No source text: `?` re-tagging the failure it propagates.
+        return;
+    }
+    fixes := host::env("GRAIL_ERR_FIXES");
+    if (fixes.len() != 0) && (end <= c.toks.len()) {
+        base := diag_offset(&c);
+        root := diag_root_file(&c, c.file);
+        mut row := file_path(&mut c, root);
+        row.push(9);
+        decimal(&mut row, base + c.toks[start].start);
+        row.push(9);
+        decimal(&mut row, base + c.toks[end - 1].end);
+        row.push(10);
+        mut at := copy_bytes(fixes);
+        at.push(47);
+        push_bytes(&mut at, store_hash(row));
+        host::write_file(at, row);
+        return;
+    }
+    mut h := copy_bytes("Grail writes `Error!Success` (`");
+    push_bytes(&mut h, source_type_name(&mut c, expected));
+    push_bytes(&mut h, "` fails with `");
+    push_bytes(&mut h, source_type_name(&mut c, err));
+    push_bytes(&mut h, "`); write `Err(...)` explicitly to return a failure, or check the `Error!Success` order");
+    diag_help(&mut c, h);
+    mut msg := copy_bytes("bare `");
+    push_bytes(&mut msg, source_type_name(&mut c, err));
+    push_bytes(&mut msg, "` cannot be implicitly returned as the error of `");
+    push_bytes(&mut msg, source_type_name(&mut c, expected));
+    push_bytes(&mut msg, "`: write `Err(...)` explicitly");
+    fail(&mut c, msg);
+}
 fn adopt_value(c: &mut C, initial: Val, start: u64, end: u64, expected: u64) -> Val {
     mut v := initial;
     if (c.raw == 0) && (expected != 0) && (expected != NO_TYPE) {
@@ -86586,6 +86623,7 @@ fn adopt_value(c: &mut C, initial: Val, start: u64, end: u64, expected: u64) -> 
             }
         }
         if !success && implements_error(&mut c, v.ty) {
+            bare_error(&mut c, v.ty, expected, start, end);
             boxed := box_error(&mut c, v);
             return adopt_value(&mut c, boxed, start, end, expected);
         }
@@ -86762,29 +86800,7 @@ fn adopt_value(c: &mut C, initial: Val, start: u64, end: u64, expected: u64) -> 
         }
         if found == 1 {
             if (c.raw == 0) && is_result_union(&mut c, expected) && (which >= result_success_count(&mut c, expected)) {
-                raw_err := args[which];
-                rk := ty_kind(&mut c, raw_err);
-                if (rk != 9) && (rk != 10) && (rk != 30) {
-                    et := base_type(&mut c, raw_err);
-                    ek := ty_kind(&mut c, et);
-                    ed := if ek == 8 { ty_arg(&mut c, et) } else { 0 };
-                    nominal_err := ((ek == 8) && !same(c.decls[ed].module, ".tuple") && !is_option_storage(&mut c, et) && !is_union(&mut c, et))
-                        || (ek == 33) || (ek == 37) || (ek == 38) || (ek == 39) || (ek == 44);
-                    if !nominal_err {
-                        mut h := copy_bytes("Grail writes `Error!Success` (`");
-                        push_bytes(&mut h, source_type_name(&mut c, expected));
-                        push_bytes(&mut h, "` fails with `");
-                        push_bytes(&mut h, source_type_name(&mut c, raw_err));
-                        push_bytes(&mut h, "`); write `Err(...)` explicitly to return a failure, or check the `Error!Success` order");
-                        diag_help(&mut c, h);
-                        mut msg := copy_bytes("bare `");
-                        push_bytes(&mut msg, source_type_name(&mut c, raw_err));
-                        push_bytes(&mut msg, "` cannot be implicitly returned as the error of `");
-                        push_bytes(&mut msg, source_type_name(&mut c, expected));
-                        push_bytes(&mut msg, "`: write `Err(...)` explicitly");
-                        fail(&mut c, msg);
-                    }
-                }
+                bare_error(&mut c, args[which], expected, start, end);
             }
             if c.raw == 0 {
                 v = adopt_value(&mut c, v, start, end, args[which]);
@@ -104265,7 +104281,8 @@ fn primary_operand_slow(c: &mut C, expected: u64, k: u64) -> Val {
     }
     if ((fsp == 19) || (fsp == 20)) && is(&mut c, "(") {
         m_role := module_copy(&mut c);
-        if (find_local(&mut c, first) == 0) && (find_func(&mut c, m_role, first) == 0) && (find_decl(&mut c, m_role, first) == 0) {
+        // A type named `Err` or `Ok` does not hide the constructor: a type is not called.
+        if (find_local(&mut c, first) == 0) && (find_func(&mut c, m_role, first) == 0) {
             return result_role_expr(&mut c, fsp == 19, expected);
         }
     }
@@ -105426,7 +105443,7 @@ fn context_result(c: &mut C, x: Val) -> Val {
         } else {
             push_error_context(&mut c, cell, msg);
         }
-        wrapped := adopt_value(&mut c, val(cell, aety), start, c.pos, result);
+        wrapped := adopt_value(&mut c, val(cell, aety), c.pos, c.pos, result);
         store_arm_word(&mut c, wrapped, slot);
         cleanup(&mut c, owners);
         ownership::merge(&mut c.check, &yes);
@@ -109770,11 +109787,36 @@ fn check_dead_defers(c: &mut C, defer_mark: u64) {
     c.defers.truncate(defer_mark);
     return;
 }
+// `Err(..)` or `Ok(..)` as the whole of `[start, end)` says which one it is: 1, 0, else 2.
+fn written_role(c: &mut C, start: u64, end: u64) -> u64 {
+    if (c.raw != 0) || (end < start + 3) || (kind_at(&mut c, start + 1) != 40) {
+        return 2;
+    }
+    name := tok_text(&mut c, start);
+    role := primary_word(name);
+    m := module_copy(&mut c);
+    if ((role != 19) && (role != 20)) || (find_local(&mut c, name) != 0) || (find_func(&mut c, m, name) != 0) {
+        return 2;
+    }
+    mut depth := 0;
+    for i in (start + 1)..end {
+        k := kind_at(&mut c, i);
+        if k == 40 {
+            depth += 1;
+        } else if k == 41 {
+            depth -= 1;
+            if (depth == 0) && (i + 1 != end) {
+                return 2;
+            }
+        }
+    }
+    return role - 19;
+}
 // Whether the returned value (written with type `written`) is a failure of the result type
 // `result`: 0 it is a success, 1 it is a failure, 2 only the value can say.
-fn returned_failure(c: &mut C, written: u64, result: u64) -> u64 {
+fn returned_failure(c: &mut C, written: u64, result: u64, start: u64, end: u64) -> u64 {
     if (written == NO_TYPE) || (same_type(&mut c, written, result) != 0) {
-        return 2;
+        return written_role(&mut c, start, end);
     }
     args := type_args(&mut c, result);
     s := result_success_count(&mut c, result);
@@ -114462,7 +114504,7 @@ fn return_exit(c: &mut C, how: u64) {
     }
     mut err := 0;
     if (c.defers.len() != 0) && (is_result_union(&mut c, expected_result)) {
-        err = returned_failure(&mut c, written, expected_result);
+        err = returned_failure(&mut c, written, expected_result, rstart, rend);
     }
     edges := c.fx_edge_kind.len();
     exit_at := if ((how == 0) || (how == 3)) && (rstart != 0) { rstart - 1 } else { rstart };

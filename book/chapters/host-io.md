@@ -13,7 +13,7 @@ arguments, `use env;` imports the module (it is not in scope otherwise):
 
 `print` and `println` write directly to stdout (unbuffered).
 For stderr and non-zero exit status, return a failure from `fn main() -> !()` (`main` may return
-`()`, `u64` or `!()` only; `return error("message")` prints `error: message` to stderr and exits
+`()`, `u64` or `!()` only; `return Err(error("message"))` prints `error: message` to stderr and exits
 non-zero, so do not repeat the `error: ` prefix yourself), or use `authority::Root::stderr()` / `host::write_fd(2, bytes)`. More general host
 access is explicit through `host`. File byte buffers remain owned values:
 
@@ -56,14 +56,14 @@ use env;
 fn main() -> !() {
     args := env::args_bytes();
     if args.len() < 2 {
-        return error("usage: show FILE");
+        return Err(error("usage: show FILE"));
     }
-    data := fs::read(args[1]) ?? return error(f"cannot read {args[1].to_text_lossy()}");
+    data := fs::read(args[1]) ?? return Err(error(f"cannot read {args[1].to_text_lossy()}"));
     println(f"{args[1].to_text_lossy()}: {data.len()} bytes");
 }
 ```
 
-`fs::read` returns `fs::Error![]u8`; `?? return error(...)` prints `error: cannot read ...` to
+`fs::read` returns `fs::Error![]u8`; `?? return Err(error(...))` prints `error: cannot read ...` to
 stderr and exits non-zero, and `fs::read_text(path) -> fs::Error!string` is the UTF-8 form.
 
 

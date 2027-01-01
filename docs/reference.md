@@ -1032,7 +1032,7 @@ fn main() {
   The erased value must be `Owned`, `Send`, `Share` and implicitly droppable. These restrictions
   apply at erasure, not to typed results. Use `error("reason")` for a message without a typed
   payload. When the success type itself implements the interface, returning it succeeds;
-  `return error(value);` explicitly fails.
+  `return Err(error(value));` explicitly fails.
 - **Catching:** match `!T` with `Ok(v)` and `Err(...)`, placing specific downcasts
   `Err(e: ParseError)` before `Err(other: error)` or `Err(_)`. A concrete downcast checks the full
   type, including generic arguments, and does not cover the open remainder. By-value extraction
@@ -1074,12 +1074,11 @@ fn main() {
   `u64!u64` or `string!string`) succeeds without changing semantics. Duplicate types within the
   same partition (`(E | E)!T` or `E!(T | T)`) remain rejected. All results match with `Ok(v)` and `Err(e)` (or `Ok(v: T)` / `Err(e: E)` for union partitions),
   including in `match`, `if Pat :=`, and `Pat := expr else`; bare type patterns on `E!T` / `!T`
-  are rejected. In concrete code where both sides contain the same type (`u64!u64`), bare injection
-  is rejected as ambiguous; construct with explicit `Ok(value)` / `Err(value)`. Concrete
-  built-in/primitive or anonymous error types (such as `string`, `str`, integers, `bool`, tuples,
-  and slices in `string!u64` or `u64!string`) cannot be implicitly injected as the failure side of
-  `E!T` — write `Err(...)` explicitly (nominal error types such as structs, enums, `distinct`
-  types, `Error`, and generic `E` parameters still inject directly).
+  are rejected. **A failure is always
+  written `Err(value)`**, whatever its type: `return Err(ParseError::Empty);`, `Err(error("reason"))`
+  for `!T`. Only a success may be written bare (`return n;`), or as `Ok(n)`; where both sides contain
+  the same type (`u64!u64`) write `Ok(value)` too. `?`, `map_err`, `ok_or` and `context` build the
+  failure themselves, so their arguments are not wrapped. `bun tools/migrate-err.mjs` rewrites older code.
 - `result.map_err(|e| convert(e))` consumes `E!T` and returns `U!T`. The `FnOnce(E) -> U`
   callback runs exactly once on failure and never on success. Both methods can forward a linear
   success value. The mapped result still needs handling, for example with `?`. For results with
@@ -1099,14 +1098,14 @@ enum ParseError {
 
 fn parse_digit(b: u8) -> ParseError!u64 {
     if (b < b'0') || (b > b'9') {
-        return ParseError::BadDigit(b);
+        return Err(ParseError::BadDigit(b));
     }
     (b - b'0').u64()
 }
 
 pub fn parse_u64(s: &str) -> ParseError!u64 {
     if s.len() == 0 {
-        return ParseError::Empty;
+        return Err(ParseError::Empty);
     }
     mut n := 0;
     for b in s.bytes() {
@@ -1130,6 +1129,8 @@ fn main() {
 ### Refinements
 
 - **Parameter predicates:** `fn get(v: &[u64], i: u64 requires i < v.len()) -> u64`.
+- **Experimental:** `ensures`, `$strict` and `$deterministic` may change after `1.0`; see
+  [stability](stability.md#experimental). `requires` and the other effects are stable.
 - **Function contracts:** One or more `requires <bool_expr>` and `ensures <bool_expr>` clauses
   after the parameter list and result type (`result` names the return value in `ensures`). Direct
   tail expressions and `return <expr>;` statements prove `ensures` identically to binding the

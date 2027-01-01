@@ -335,7 +335,7 @@ struct PlatformState {
             ctx = SSL_CTX_new(TLS_client_method());
         }
         if ctx == 0 {
-            return Error::Protocol(0);
+            return Err(Error::Protocol(0));
         }
         unsafe {
             SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, 0);
@@ -358,7 +358,7 @@ struct PlatformState {
             for protocol in &cfg.alpn {
                 if protocol.len() > 255 {
                     context_free(ctx);
-                    return Error::Protocol(0);
+                    return Err(Error::Protocol(0));
                 }
                 wire.push(protocol.len().u8());
                 for b in &protocol {
@@ -371,7 +371,7 @@ struct PlatformState {
             }
             if ok != 0 {
                 context_free(ctx);
-                return Error::Protocol(0);
+                return Err(Error::Protocol(0));
             }
         }
         // A client certificate and key, when the policy names one.
@@ -395,11 +395,11 @@ struct PlatformState {
             }
             if loaded != 1 {
                 context_free(ctx);
-                return Error::Protocol(0);
+                return Err(Error::Protocol(0));
             }
             if checked != 1 {
                 context_free(ctx);
-                return Error::Protocol(0);
+                return Err(Error::Protocol(0));
             }
         }
         // Trust anchors: an explicit CA, or the system store. An empty store is a refusal.
@@ -423,11 +423,11 @@ struct PlatformState {
         }
         if loaded_ok != 1 {
             context_free(ctx);
-            return Error::NoTrustStore;
+            return Err(Error::NoTrustStore);
         }
         if context_store_count(ctx) == 0 {
             context_free(ctx);
-            return Error::NoTrustStore;
+            return Err(Error::NoTrustStore);
         }
         ctx
     }
@@ -478,7 +478,7 @@ struct PlatformState {
             ssl = SSL_new(ctx);
         }
         if ssl == 0 {
-            return Error::Protocol(0);
+            return Err(Error::Protocol(0));
         }
         mut rbio: u64 = 0;
         unsafe {
@@ -486,7 +486,7 @@ struct PlatformState {
         }
         if rbio == 0 {
             session_abandon(ssl);
-            return Error::Protocol(0);
+            return Err(Error::Protocol(0));
         }
         mut wbio: u64 = 0;
         unsafe {
@@ -497,7 +497,7 @@ struct PlatformState {
                 BIO_free(rbio);
             }
             session_abandon(ssl);
-            return Error::Protocol(0);
+            return Err(Error::Protocol(0));
         }
         // `SSL_set_bio` takes ownership of both BIOs, so `SSL_free` releases them.
         unsafe {
@@ -514,7 +514,7 @@ struct PlatformState {
             }
             if ok != 1 {
                 session_abandon(ssl);
-                return Error::Verify(0);
+                return Err(Error::Verify(0));
             }
         } else {
             name := cstring(server_name);
@@ -524,7 +524,7 @@ struct PlatformState {
             }
             if host_ok != 1 {
                 session_abandon(ssl);
-                return Error::Verify(0);
+                return Err(Error::Verify(0));
             }
             mut sni_ok: i64 = 0;
             unsafe {
@@ -537,7 +537,7 @@ struct PlatformState {
             }
             if sni_ok == 0 {
                 session_abandon(ssl);
-                return Error::Protocol(0);
+                return Err(Error::Protocol(0));
             }
         }
         PlatformState { p0: ssl, p1: rbio, p2: wbio, p3: 0 }
@@ -704,7 +704,7 @@ impl TlsClient {
             Ok(_) => st,
             Err(error) => {
                 st.abandon();
-                error
+                Err(error)
             }
         }
     }
@@ -716,12 +716,12 @@ pub fn dial(address: string, port: u64) -> Error!socket::Stream {
     addr := match ip::Ip::parse(address.bytes()) {
         Some(found) => found,
         None => {
-            return Error::Io(22);
+            return Err(Error::Io(22));
         },
     };
     match socket::connect(&addr, port, 0) {
         Ok(stream) => stream,
-        Err(error) => transport_error(error),
+        Err(error) => Err(transport_error(error)),
     }
 }
 
@@ -790,7 +790,7 @@ impl<t, $linear T: io::Read + io::Write> TlsStream<t, T> {
         while offset < data.len() {
             part := self.write_some(data[offset..])?;
             if part == 0 {
-                return Error::Closed;
+                return Err(Error::Closed);
             }
             offset += part;
         }
@@ -868,7 +868,7 @@ impl<t, $linear T: io::Read + io::Write> TlsStream<t, T> {
             self.fill(rbio)?;
             return 0;
         }
-        fail(ssl, code)
+        Err(fail(ssl, code))
     }
 
     fn read_some(&mut self, buffer: &mut []u8) -> Error!u64 {
@@ -918,7 +918,7 @@ impl<t, $linear T: io::Read + io::Write> TlsStream<t, T> {
             if code == SSL_ERROR_WANT_WRITE {
                 return ();
             }
-            return fail(ssl, code);
+            return Err(fail(ssl, code));
         }
         ()
     }
@@ -944,7 +944,7 @@ impl<t, $linear T: io::Read + io::Write> TlsStream<t, T> {
             chunk := head(&buf, got.u64());
             match self.write_transport(chunk) {
                 Err(e) => {
-                    return transport_failure(e);
+                    return Err(transport_failure(e));
                 }
                 Ok(_) => (),
             }
@@ -957,19 +957,19 @@ impl<t, $linear T: io::Read + io::Write> TlsStream<t, T> {
         mut buf := []u8[0; 16384];
         got := match self.read_transport(&mut buf[..]) {
             Err(e) => {
-                return transport_failure(e);
+                return Err(transport_failure(e));
             }
             Ok(n) => n,
         };
         if got == 0 {
-            return Error::Closed;
+            return Err(Error::Closed);
         }
         mut wrote: i32 = 0;
         unsafe {
             wrote = BIO_write(rbio, buf[0..got]);
         }
         if wrote <= 0 {
-            return Error::Protocol(0);
+            return Err(Error::Protocol(0));
         }
         ()
     }

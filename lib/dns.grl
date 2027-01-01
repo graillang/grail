@@ -265,7 +265,7 @@ fn read_name(message: &[u8], start: u64) -> ([]u8, u64)? {
 // The message as a header plus its answer section; every section counts against the message length.
 pub fn parse_response(message: &[u8]) -> Error!Response {
     if message.len() < 12 {
-        return malformed();
+        return Err(malformed());
     }
     id := read_u16(message, 0);
     flags := read_u16(message, 2);
@@ -279,11 +279,11 @@ pub fn parse_response(message: &[u8]) -> Error!Response {
                 at = question.1;
             },
             None => {
-                return malformed();
+                return Err(malformed());
             }
         }
         if at + 4 > message.len() {
-            return malformed();
+            return Err(malformed());
         }
         at += 4;
         q += 1;
@@ -296,18 +296,18 @@ pub fn parse_response(message: &[u8]) -> Error!Response {
                 at = name.1;
             },
             None => {
-                return malformed();
+                return Err(malformed());
             }
         }
         if at + 10 > message.len() {
-            return malformed();
+            return Err(malformed());
         }
         rtype := read_u16(message, at);
         ttl := read_be(message, at + 4, 4);
         rdlength := read_u16(message, at + 8);
         at += 10;
         if at + rdlength > message.len() {
-            return malformed();
+            return Err(malformed());
         }
         data := message[at..at + rdlength].to_vec();
         records.push(Answer { rtype, ttl, data });
@@ -393,10 +393,10 @@ impl Resolver {
 // from that address and port before `timeout_ms`. A datagram from anywhere else is not a reply and
 // is dropped while the wait goes on, so a spoofed answer has to match the source as well as the id.
 fn exchange_udp(query: &[u8], server: &ip::Ip, port: u64, timeout_ms: u64) -> Error![]u8 {
-    socket := socket::datagram(server.family()) ?? return Error::Transport;
+    socket := socket::datagram(server.family()) ?? return Err(Error::Transport);
     if !socket.send_to(server, port, query) {
         socket.close().ignore();
-        return Error::Transport;
+        return Err(Error::Transport);
     }
     deadline := host::now_ms() + timeout_ms;
     mut buffer := []u8[0; 4096];
@@ -404,18 +404,18 @@ fn exchange_udp(query: &[u8], server: &ip::Ip, port: u64, timeout_ms: u64) -> Er
         now := host::now_ms();
         if now >= deadline {
             socket.close().ignore();
-            return Error::Timeout;
+            return Err(Error::Timeout);
         }
         received := match socket.recv_packet(&mut buffer, deadline - now) {
             Err(e) => {
                 socket.close().ignore();
-                return waited(e);
+                return Err(waited(e));
             },
             Ok(p) => p,
         };
         Some(packet) := received else {
             socket.close().ignore();
-            return Error::Timeout;
+            return Err(Error::Timeout);
         };
         if (packet.port == port) && same_address(&packet.from, server) {
             socket.close().ignore();
@@ -446,7 +446,7 @@ fn same_address(from: &ip::Ip, server: &ip::Ip) -> bool {
 // One TCP exchange: the two-byte length prefix RFC 1035 section 4.2.2 puts in front of the message,
 // then the reply in the same framing. What a truncated UDP answer is retried with.
 fn exchange_tcp(query: &[u8], server: &ip::Ip, port: u64, timeout_ms: u64) -> Error![]u8 {
-    mut stream := socket::connect(server, port, timeout_ms) ?? return Error::Transport;
+    mut stream := socket::connect(server, port, timeout_ms) ?? return Err(Error::Transport);
     mut framed := []u8::with_capacity(2 + query.len());
     push_u16(&mut framed, query.len());
     framed.append(query);
@@ -459,12 +459,12 @@ fn exchange_tcp(query: &[u8], server: &ip::Ip, port: u64, timeout_ms: u64) -> Er
 fn send_framed(stream: &mut socket::Stream, framed: &[u8], timeout_ms: u64) -> Error![]u8 {
     sent := match stream.write_all(framed) {
         Err(e) => {
-            return waited(e);
+            return Err(waited(e));
         },
         Ok(all) => all,
     };
     if !sent {
-        return Error::Transport;
+        return Err(Error::Transport);
     }
     header := read_exactly(stream, 2, timeout_ms)?;
     read_exactly(stream, read_u16(&header, 0), timeout_ms)
@@ -478,12 +478,12 @@ fn read_exactly(stream: &mut socket::Stream, count: u64, timeout_ms: u64) -> Err
         mut chunk := []u8[0; (count - out.len()).min(4096)];
         got := match stream.read(&mut chunk, timeout_ms) {
             Err(e) => {
-                return waited(e);
+                return Err(waited(e));
             },
             Ok(n) => n,
         };
         if got == 0 {
-            return Error::Timeout;
+            return Err(Error::Timeout);
         }
         out.append(chunk[0..got]);
     }
@@ -497,13 +497,13 @@ fn ask(server: &ip::Ip, port: u64, query: &[u8], our_id: u64, timeout_ms: u64) -
     parsed := parse_response(&reply)?;
     if parsed.id != our_id {
         // A stray reply, not an answer to this query: treat it like a lost one.
-        return Error::Timeout;
+        return Err(Error::Timeout);
     }
     if parsed.truncated == 1 {
         larger := exchange_tcp(query, server, port, timeout_ms)?;
         again := parse_response(&larger)?;
         if again.id != our_id {
-            return Error::Malformed;
+            return Err(Error::Malformed);
         }
         return again;
     }
@@ -527,7 +527,7 @@ fn lookup(resolver: &Resolver, name: &[u8], rtype: u64) -> Error![]ip::Ip {
             one.push(literal);
             return one;
         }
-        return Error::NoAddress;
+        return Err(Error::NoAddress);
     }
     mut tried := 0;
     while tried < resolver.servers.len() {
@@ -536,33 +536,33 @@ fn lookup(resolver: &Resolver, name: &[u8], rtype: u64) -> Error![]ip::Ip {
         // One id per question and per server (RFC 5452 section 9.2): a reply is accepted only by the
         // exchange that asked it.
         id := query_id();
-        query := encode_query(id, name, rtype) ?? return Error::Malformed;
+        query := encode_query(id, name, rtype) ?? return Err(Error::Malformed);
         match ask(server, resolver.port, &query, id, resolver.timeout_ms) {
             Ok(response) => {
                 if response.rcode == 3 {
-                    return Error::NxDomain;
+                    return Err(Error::NxDomain);
                 }
                 if response.rcode != 0 {
-                    return Error::ServerFailure(response.rcode);
+                    return Err(Error::ServerFailure(response.rcode));
                 }
                 found := response.addresses();
                 if found.len() == 0 {
-                    return Error::NoAddress;
+                    return Err(Error::NoAddress);
                 }
                 return found;
             },
             Err(error) => {
                 // Timeouts and mangled replies move on to the next nameserver; nothing else does.
                 if temporary(&error) == false {
-                    return error;
+                    return Err(error);
                 }
             }
         }
     }
     if resolver.servers.len() == 0 {
-        return Error::NoNameServer;
+        return Err(Error::NoNameServer);
     }
-    Error::Timeout
+    Err(Error::Timeout)
 }
 
 impl Resolver {
@@ -585,7 +585,7 @@ impl Resolver {
             },
             Err(error) => {
                 if nxdomain(&error) {
-                    return error;
+                    return Err(error);
                 }
                 first_error = Some(error);
             }
@@ -603,7 +603,7 @@ impl Resolver {
             }
         }
         if out.len() == 0 {
-            return first_error.expect("every server that answered nothing recorded an error");
+            return Err(first_error.expect("every server that answered nothing recorded an error"));
         }
         out
     }
@@ -620,7 +620,7 @@ impl Resolver {
                     out.push(v4);
                 },
                 .V6(_) => {
-                    return Error::NoAddress;
+                    return Err(Error::NoAddress);
                 }
             }
         }
@@ -636,7 +636,7 @@ impl Resolver {
         for addr in found {
             match addr {
                 .V4(_) => {
-                    return Error::NoAddress;
+                    return Err(Error::NoAddress);
                 },
                 .V6(v6) => {
                     out.push(v6);

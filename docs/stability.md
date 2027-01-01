@@ -74,8 +74,8 @@ The language surface specified in [docs/reference.md](reference.md) is on the `1
   `Pat := expr else` / `let` chains, and reference-mode payload binding.
 - Generics, value generics (`<@N: u64>`), interfaces, coherence/orphan rules, explicit owning
   erasure (`Box<dyn I>`, `Box<Fn>`), explicit `Box::new(...)`, and `$derive(Eq, Ord, Hash, Clone, Debug, Default)`.
-- Refinements (`where`, `requires`, `ensures`, `$strict`) and checked effects (`$no_alloc`,
-  `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic`)
+- Refinements (`where`, `requires`) and checked effects (`$no_alloc`, `$no_panic`, `$no_block`,
+  `$no_suspend`, `$no_host`)
   with callable effect polymorphism and package-boundary declared effect promises.
 - Single bounded compile-time interpreter (`@(expr)`, `@if`, `@for`, `@assert`, `@embed`, `size_of`,
   `align_of`, `offset_of`).
@@ -83,6 +83,17 @@ The language surface specified in [docs/reference.md](reference.md) is on the `1
   `Send`/`Share`/`Owned`, `$thread_affine`, `Send`/`Share`).
 - Explicit `unsafe` boundaries (`unsafe { ... }`, `unsafe fn`, `unsafe struct`, `unsafe = "forbid"`),
   pointer provenance (`expose`/`from_exposed`/`with_addr`), and `extern "C"` FFI.
+
+### Experimental
+
+These work and are tested, but are **not** part of the `1.0` compatibility guarantee: a minor release
+may change or remove them, with a changelog entry. Nothing else depends on using them.
+
+| Feature | Why it is not frozen yet |
+|---|---|
+| `ensures` | Barely used outside the compiler and standard library. |
+| `$strict`, `--strict-refinements` | What the prover can discharge still changes between releases, so which programs pass does too. |
+| `$deterministic` | No application relies on it yet. |
 
 ### Surface Counts (round 2)
 

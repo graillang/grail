@@ -385,14 +385,14 @@ fn sha256_hex(data: &[u8]) -> []u8 {
 // A reader for the subset of TOML a manifest and a lockfile writer need, and an explicit refusal
 // for everything else. Each refusal names the construct and the line: a configuration file that is
 // silently half-understood is worse than one that is rejected.
-struct Err {
+struct PkgError {
     line: u64,
     message: []u8
 }
-fn err(line: u64, message: []u8) -> Err {
-    return Err { line: line, message: message };
+fn err(line: u64, message: []u8) -> PkgError {
+    return PkgError { line: line, message: message };
 }
-fn err_text(e: &Err) -> []u8 {
+fn err_text(e: &PkgError) -> []u8 {
     n := dec(e.line);
     head := catb("line ", n);
     body := catb(head, ": ");
@@ -521,9 +521,9 @@ fn hex_value(c: u64) -> u64 {
     return NO_INDEX;
 }
 // One escape sequence, positioned after its backslash.
-fn toml_escape(text: &[u8], cur: &mut Cur) -> Err![]u8 {
+fn toml_escape(text: &[u8], cur: &mut Cur) -> PkgError![]u8 {
     if cur.pos >= text.len() {
-        return err(cur.line, copyb("unterminated escape sequence"));
+        return Err(err(cur.line, copyb("unterminated escape sequence")));
     }
     c := text[cur.pos];
     cur.pos += 1;
@@ -549,36 +549,36 @@ fn toml_escape(text: &[u8], cur: &mut Cur) -> Err![]u8 {
         mut code: u64 = 0;
         for _ in 4 {
             if cur.pos >= text.len() {
-                return err(cur.line, copyb("truncated \\u escape"));
+                return Err(err(cur.line, copyb("truncated \\u escape")));
             }
             d := hex_value(text[cur.pos].u64());
             cur.pos += 1;
             if d == NO_INDEX {
-                return err(cur.line, copyb("\\u escape needs four hex digits"));
+                return Err(err(cur.line, copyb("\\u escape needs four hex digits")));
             }
             code = code * 16 + d;
         }
         if (code >= 55296) && (code <= 57343) {
-            return err(
+            return Err(err(
                 cur.line,
                 copyb("surrogate escapes are not supported (no \\U escapes)")
-            );
+            ));
         }
         return utf8_of(code);
     }
-    return err(cur.line, copyb("unsupported escape sequence"));
+    return Err(err(cur.line, copyb("unsupported escape sequence")));
 }
-fn toml_string(text: &[u8], cur: &mut Cur, quote: u64) -> Err![]u8 {
+fn toml_string(text: &[u8], cur: &mut Cur, quote: u64) -> PkgError![]u8 {
     if cur.pos + 2 < text.len() {
         if (text[cur.pos + 1].u64() == quote) && (text[cur.pos + 2].u64() == quote) {
-            return err(cur.line, copyb("multi-line strings are not supported"));
+            return Err(err(cur.line, copyb("multi-line strings are not supported")));
         }
     }
     cur.pos += 1;
     mut out := []u8();
     while true {
         if cur.pos >= text.len() {
-            return err(cur.line, copyb("unterminated string"));
+            return Err(err(cur.line, copyb("unterminated string")));
         }
         c := text[cur.pos];
         if c.u64() == quote {
@@ -596,9 +596,9 @@ fn toml_string(text: &[u8], cur: &mut Cur, quote: u64) -> Err![]u8 {
     }
     return out;
 }
-fn toml_key_part(text: &[u8], cur: &mut Cur) -> Err![]u8 {
+fn toml_key_part(text: &[u8], cur: &mut Cur) -> PkgError![]u8 {
     if cur.pos >= text.len() {
-        return err(cur.line, copyb("expected a key"));
+        return Err(err(cur.line, copyb("expected a key")));
     }
     c := text[cur.pos];
     if (c == '"') || (c == '\'') {
@@ -615,12 +615,12 @@ fn toml_key_part(text: &[u8], cur: &mut Cur) -> Err![]u8 {
         }
     }
     if out.len() == 0 {
-        return err(cur.line, copyb("expected a bare or quoted key"));
+        return Err(err(cur.line, copyb("expected a bare or quoted key")));
     }
     return out;
 }
 // A dotted key path, as "a.b.c".
-fn toml_key(text: &[u8], cur: &mut Cur) -> Err![]u8 {
+fn toml_key(text: &[u8], cur: &mut Cur) -> PkgError![]u8 {
     mut out := []u8();
     mut first := true;
     while true {
@@ -639,7 +639,7 @@ fn toml_key(text: &[u8], cur: &mut Cur) -> Err![]u8 {
     }
     return out;
 }
-fn toml_int(text: &[u8], cur: &mut Cur) -> Err!i64 {
+fn toml_int(text: &[u8], cur: &mut Cur) -> PkgError!i64 {
     mut negative := false;
     if text[cur.pos] == '+' {
         cur.pos += 1;
@@ -658,18 +658,18 @@ fn toml_int(text: &[u8], cur: &mut Cur) -> Err!i64 {
         }
     }
     if cur.pos == start {
-        return err(cur.line, copyb("expected a digit"));
+        return Err(err(cur.line, copyb("expected a digit")));
     }
     if cur.pos < text.len() {
         c := text[cur.pos];
         if (c == '.') || (c == 'e') || (c == 'E') {
-            return err(cur.line, copyb("floats are not supported (integers only)"));
+            return Err(err(cur.line, copyb("floats are not supported (integers only)")));
         }
         if c == '_' {
-            return err(cur.line, copyb("digit separators are not supported"));
+            return Err(err(cur.line, copyb("digit separators are not supported")));
         }
         if (c == '-') || (c == ':') {
-            return err(cur.line, copyb("dates and times are not supported"));
+            return Err(err(cur.line, copyb("dates and times are not supported")));
         }
     }
     mut v: u64 = 0;
@@ -692,9 +692,9 @@ fn tail_from(text: &[u8], at: u64) -> []u8 {
     }
     return out;
 }
-fn toml_value(text: &[u8], cur: &mut Cur) -> Err!Toml {
+fn toml_value(text: &[u8], cur: &mut Cur) -> PkgError!Toml {
     if cur.pos >= text.len() {
-        return err(cur.line, copyb("expected a value"));
+        return Err(err(cur.line, copyb("expected a value")));
     }
     c := text[cur.pos];
     if (c == '"') || (c == '\'') {
@@ -722,18 +722,18 @@ fn toml_value(text: &[u8], cur: &mut Cur) -> Err!Toml {
         n := toml_int(text, &mut cur)?;
         return Toml::TInt(n);
     }
-    return err(
+    return Err(err(
         cur.line,
         copyb("unsupported value: strings, integers, booleans, arrays and inline tables only")
-    );
+    ));
 }
-fn toml_array(text: &[u8], cur: &mut Cur) -> Err![]Toml {
+fn toml_array(text: &[u8], cur: &mut Cur) -> PkgError![]Toml {
     cur.pos += 1;
     mut out := []Toml();
     while true {
         toml_skip(text, &mut cur);
         if cur.pos >= text.len() {
-            return err(cur.line, copyb("unterminated array"));
+            return Err(err(cur.line, copyb("unterminated array")));
         }
         if text[cur.pos] == ']' {
             cur.pos += 1;
@@ -743,7 +743,7 @@ fn toml_array(text: &[u8], cur: &mut Cur) -> Err![]Toml {
         out.push(v);
         toml_skip(text, &mut cur);
         if cur.pos >= text.len() {
-            return err(cur.line, copyb("unterminated array"));
+            return Err(err(cur.line, copyb("unterminated array")));
         }
         c := text[cur.pos];
         if c == ',' {
@@ -753,12 +753,12 @@ fn toml_array(text: &[u8], cur: &mut Cur) -> Err![]Toml {
                 cur.pos += 1;
                 return out;
             }
-            return err(cur.line, copyb("expected ',' or ']' in an array"));
+            return Err(err(cur.line, copyb("expected ',' or ']' in an array")));
         }
     }
     return out;
 }
-fn toml_inline(text: &[u8], cur: &mut Cur) -> Err![]TomlEntry {
+fn toml_inline(text: &[u8], cur: &mut Cur) -> PkgError![]TomlEntry {
     cur.pos += 1;
     mut out := []TomlEntry();
     toml_skip(text, &mut cur);
@@ -771,10 +771,10 @@ fn toml_inline(text: &[u8], cur: &mut Cur) -> Err![]TomlEntry {
         key := toml_key_part(text, &mut cur)?;
         toml_skip(text, &mut cur);
         if cur.pos >= text.len() {
-            return err(cur.line, copyb("unterminated inline table"));
+            return Err(err(cur.line, copyb("unterminated inline table")));
         }
         if text[cur.pos] != '=' {
-            return err(cur.line, copyb("expected '=' in an inline table"));
+            return Err(err(cur.line, copyb("expected '=' in an inline table")));
         }
         cur.pos += 1;
         toml_skip(text, &mut cur);
@@ -782,33 +782,33 @@ fn toml_inline(text: &[u8], cur: &mut Cur) -> Err![]TomlEntry {
         for i in out.len() {
             e := &out[i];
             if eqb(e.key, key) {
-                return err(cur.line, copyb("duplicate key in an inline table"));
+                return Err(err(cur.line, copyb("duplicate key in an inline table")));
             }
         }
         entry := TomlEntry { key: key, line: cur.line, value: value };
         out.push(entry);
         toml_skip(text, &mut cur);
         if cur.pos >= text.len() {
-            return err(cur.line, copyb("unterminated inline table"));
+            return Err(err(cur.line, copyb("unterminated inline table")));
         }
         c := text[cur.pos];
         if c == ',' {
             cur.pos += 1;
             toml_skip(text, &mut cur);
             if (cur.pos < text.len()) && (text[cur.pos] == '}') {
-                return err(cur.line, copyb("an inline table may not end with a comma"));
+                return Err(err(cur.line, copyb("an inline table may not end with a comma")));
             }
         } else {
             if c == '}' {
                 cur.pos += 1;
                 return out;
             }
-            return err(cur.line, copyb("expected ',' or '}' in an inline table"));
+            return Err(err(cur.line, copyb("expected ',' or '}' in an inline table")));
         }
     }
     return out;
 }
-pub fn toml_parse(text: &[u8]) -> Err!TomlDoc {
+pub fn toml_parse(text: &[u8]) -> PkgError!TomlDoc {
     mut doc := toml_doc();
     rows := split_lines(text);
     mut current: u64 = 0;
@@ -823,22 +823,22 @@ pub fn toml_parse(text: &[u8]) -> Err!TomlDoc {
         }
         if t[0] == '[' {
             if (1 < t.len()) && (t[1] == '[') {
-                return err(ln, copyb("arrays of tables ([[name]]) are not supported"));
+                return Err(err(ln, copyb("arrays of tables ([[name]]) are not supported")));
             }
             mut cur := Cur { pos: 1, line: ln };
             path := toml_key(&t, &mut cur)?;
             toml_skip(&t, &mut cur);
             if (cur.pos >= t.len()) || (t[cur.pos] != ']') {
-                return err(ln, copyb("expected ']' to close a table header"));
+                return Err(err(ln, copyb("expected ']' to close a table header")));
             }
             cur.pos += 1;
             toml_skip(&t, &mut cur);
             if cur.pos < t.len() {
-                return err(ln, copyb("unexpected text after a table header"));
+                return Err(err(ln, copyb("unexpected text after a table header")));
             }
             if toml_table_index(&doc, &path) != NO_INDEX {
                 head := catb("table [", path);
-                return err(ln, catb(head, "] is defined twice"));
+                return Err(err(ln, catb(head, "] is defined twice")));
             }
             doc.tables.push(TomlTable { path: path, line: ln, entries: []TomlEntry() });
             current = doc.tables.len() - 1;
@@ -847,18 +847,18 @@ pub fn toml_parse(text: &[u8]) -> Err!TomlDoc {
             key := toml_key(&t, &mut cur)?;
             toml_skip(&t, &mut cur);
             if (cur.pos >= t.len()) || (t[cur.pos] != '=') {
-                return err(ln, copyb("expected '=' after a key"));
+                return Err(err(ln, copyb("expected '=' after a key")));
             }
             cur.pos += 1;
             toml_skip(&t, &mut cur);
             value := toml_value(&t, &mut cur)?;
             toml_skip(&t, &mut cur);
             if cur.pos < t.len() {
-                return err(ln, copyb("unexpected text after a value"));
+                return Err(err(ln, copyb("unexpected text after a value")));
             }
             if toml_has(&doc, current, &key) {
                 head := catb("duplicate key ", key);
-                return err(ln, head);
+                return Err(err(ln, head));
             }
             toml_put(&mut doc, current, key, ln, value);
         }
@@ -974,45 +974,45 @@ struct Req {
     any: u64
 }
 // An error with no line: semantic problems in a version or requirement string.
-fn verr(message: []u8) -> Err {
-    return Err { line: 0, message: message };
+fn verr(message: []u8) -> PkgError {
+    return PkgError { line: 0, message: message };
 }
 fn ver_new(major: u64, minor: u64, patch: u64, text: []u8) -> Ver {
     return Ver { major: major, minor: minor, patch: patch, pre: [][]u8(), text: text };
 }
 // Numeric segments must be decimal with no leading zero (semver 2.0.0 §2).
-fn seg_num(seg: &[u8], what: &[u8]) -> Err!u64 {
+fn seg_num(seg: &[u8], what: &[u8]) -> PkgError!u64 {
     if !digits_only(seg) {
-        return verr(
+        return Err(verr(
             catb("version part is not a decimal number: <", catb(seg, ">"))
-        );
+        ));
     }
     if (1 < seg.len()) && (seg[0] == '0') {
-        return verr(
+        return Err(verr(
             catb("version part has a leading zero: <", catb(seg, ">"))
-        );
+        ));
     }
     return num(seg);
 }
-pub fn version_parse(text: &[u8]) -> Err!Ver {
+pub fn version_parse(text: &[u8]) -> PkgError!Ver {
     return version_parse_full(text, 1);
 }
 // `exact` = 1: exactly MAJOR.MINOR.PATCH (a version on its own). `exact` = 0: a requirement may
 // write `1` or `1.2`, and the missing segments are zero (`~1.2` is `~1.2.0`).
-fn version_parse_full(text: &[u8], exact: u64) -> Err!Ver {
+fn version_parse_full(text: &[u8], exact: u64) -> PkgError!Ver {
     if text.len() == 0 {
-        return verr(copyb("empty version"));
+        return Err(verr(copyb("empty version")));
     }
     mut head := trim(text);
     plus := indexb(head, "+");
     if plus != NO_INDEX {
         build := tail_from(&head, plus + 1);
         if build.len() == 0 {
-            return verr(copyb("empty build metadata after '+'"));
+            return Err(verr(copyb("empty build metadata after '+'")));
         }
         for i in build.len() {
             if !is_ident(build[i].u64()) && (build[i] != '.') {
-                return verr(copyb("build metadata may only hold [0-9A-Za-z-.] identifiers"));
+                return Err(verr(copyb("build metadata may only hold [0-9A-Za-z-.] identifiers")));
             }
         }
         cut := head_from(&head, 0, plus);
@@ -1024,21 +1024,21 @@ fn version_parse_full(text: &[u8], exact: u64) -> Err!Ver {
     if dash != NO_INDEX {
         pretail := tail_from(&head, dash + 1);
         if pretail.len() == 0 {
-            return verr(copyb("empty pre-release after '-'"));
+            return Err(verr(copyb("empty pre-release after '-'")));
         }
         ids := split_char(pretail, '.');
         for i in ids.len() {
             id := item(&ids, i);
             if id.len() == 0 {
-                return verr(copyb("empty pre-release identifier"));
+                return Err(verr(copyb("empty pre-release identifier")));
             }
             for j in id.len() {
                 if !is_ident(id[j].u64()) {
-                    return verr(copyb("pre-release identifiers may only hold [0-9A-Za-z-]"));
+                    return Err(verr(copyb("pre-release identifiers may only hold [0-9A-Za-z-]")));
                 }
             }
             if digits_only(id) && (1 < id.len()) && (id[0] == '0') {
-                return verr(copyb("pre-release numeric identifier has a leading zero"));
+                return Err(verr(copyb("pre-release numeric identifier has a leading zero")));
             }
             pre.push(id);
         }
@@ -1047,20 +1047,20 @@ fn version_parse_full(text: &[u8], exact: u64) -> Err!Ver {
     }
     segs := split_char(core, '.');
     if 3 < segs.len() {
-        return verr(
+        return Err(verr(
             catb(
                 "a version has at most MAJOR.MINOR.PATCH, got <",
                 catb(core, ">")
             )
-        );
+        ));
     }
     if (segs.len() != 3) && (exact != 0) {
-        return verr(
+        return Err(verr(
             catb(
                 "a version needs exactly MAJOR.MINOR.PATCH, got <",
                 catb(core, ">")
             )
-        );
+        ));
     }
     major_seg := item(&segs, 0);
     major := seg_num(major_seg, "major")?;
@@ -1223,10 +1223,10 @@ fn req_op(text: &[u8]) -> OpRead {
     }
     return OpRead { op: 5, at: 0 };
 }
-pub fn requirement_parse(text: &[u8]) -> Err!Req {
+pub fn requirement_parse(text: &[u8]) -> PkgError!Req {
     t := trim(text);
     if t.len() == 0 {
-        return verr(copyb("empty version requirement"));
+        return Err(verr(copyb("empty version requirement")));
     }
     if eqb(t, "*") {
         return req_any();
@@ -1236,26 +1236,26 @@ pub fn requirement_parse(text: &[u8]) -> Err!Req {
     for i in pieces.len() {
         piece := trim(&item(&pieces, i));
         if piece.len() == 0 {
-            return err(
+            return Err(err(
                 0,
                 catb("empty comparator in requirement <", catb(t, ">"))
-            );
+            ));
         }
         read := req_op(&piece);
         op := read.op;
         body := trim(&tail_from(&piece, read.at));
         if body.len() == 0 {
-            return err(
+            return Err(err(
                 0,
                 catb("comparator with no version in <", catb(t, ">"))
-            );
+            ));
         }
         match version_parse_full(body, 0) {
             Ok(v) => {
                 cmps.push(cmp_new(op, v, numeric_parts(body)));
             },
             Err(_) => {
-                return err(0, catb("bad version in <", catb(piece, ">")));
+                return Err(err(0, catb("bad version in <", catb(piece, ">"))));
             }
         }
     }
@@ -1437,11 +1437,11 @@ fn json_skip(text: &[u8], cur: &mut JCursor) {
 }
 fn json_literal(text: &[u8], cur: &mut JCursor, word: &[u8]) -> JsonErr!() {
     if cur.size < cur.text_at + word.len() {
-        return jerr(cur.text_at, copyb("unexpected end of input"));
+        return Err(jerr(cur.text_at, copyb("unexpected end of input")));
     }
     for i in word.len() {
         if text[cur.text_at + i] != word[i] {
-            return jerr(cur.text_at, catb("expected <", catb(word, ">")));
+            return Err(jerr(cur.text_at, catb("expected <", catb(word, ">"))));
         }
     }
     cur.text_at += word.len();
@@ -1464,7 +1464,7 @@ fn json_string(text: &[u8], cur: &mut JCursor) -> JsonErr![]u8 {
     mut out := []u8();
     while true {
         if cur.size <= cur.text_at {
-            return jerr(cur.text_at, copyb("unterminated string"));
+            return Err(jerr(cur.text_at, copyb("unterminated string")));
         }
         c := text[cur.text_at];
         if c == '"' {
@@ -1472,12 +1472,12 @@ fn json_string(text: &[u8], cur: &mut JCursor) -> JsonErr![]u8 {
             return out;
         }
         if c < 32 {
-            return jerr(cur.text_at, copyb("raw control character in a string"));
+            return Err(jerr(cur.text_at, copyb("raw control character in a string")));
         }
         if c == '\\' {
             cur.text_at += 1;
             if cur.size <= cur.text_at {
-                return jerr(cur.text_at, copyb("unterminated escape"));
+                return Err(jerr(cur.text_at, copyb("unterminated escape")));
             }
             e := text[cur.text_at];
             cur.text_at += 1;
@@ -1501,32 +1501,32 @@ fn json_string(text: &[u8], cur: &mut JCursor) -> JsonErr![]u8 {
                                 } else {
                                     if e == 'u' {
                                         if cur.size < cur.text_at + 4 {
-                                            return jerr(
+                                            return Err(jerr(
                                                 cur.text_at,
                                                 copyb("truncated \\u escape")
-                                            );
+                                            ));
                                         }
                                         code := json_hex4(text, cur.text_at);
                                         if code == NO_INDEX {
-                                            return jerr(
+                                            return Err(jerr(
                                                 cur.text_at,
                                                 copyb("\\u escape needs four hex digits")
-                                            );
+                                            ));
                                         }
                                         cur.text_at += 4;
                                         if (code >= 55296) && (code <= 57343) {
-                                            return jerr(
+                                            return Err(jerr(
                                                 cur.text_at,
                                                 copyb("surrogate escapes are not supported")
-                                            );
+                                            ));
                                         }
                                         piece := utf8_of(code);
                                         pushb(&mut out, piece);
                                     } else {
-                                        return jerr(
+                                        return Err(jerr(
                                             cur.text_at,
                                             copyb("unsupported escape sequence")
-                                        );
+                                        ));
                                     }
                                 }
                             }
@@ -1556,15 +1556,15 @@ fn json_number(text: &[u8], cur: &mut JCursor) -> JsonErr!i64 {
         }
     }
     if cur.text_at == start + negative.u64() {
-        return jerr(start, copyb("expected a number"));
+        return Err(jerr(start, copyb("expected a number")));
     }
     if cur.text_at < cur.size {
         c := text[cur.text_at];
         if (c == '.') || (c == 'e') || (c == 'E') {
-            return jerr(
+            return Err(jerr(
                 cur.text_at,
                 copyb("only integer numbers are accepted here (no fraction or exponent)")
-            );
+            ));
         }
     }
     mut v: u64 = 0;
@@ -1581,7 +1581,7 @@ fn json_number(text: &[u8], cur: &mut JCursor) -> JsonErr!i64 {
 fn json_value(text: &[u8], cur: &mut JCursor) -> JsonErr!Json {
     json_skip(text, &mut cur);
     if cur.size <= cur.text_at {
-        return jerr(cur.text_at, copyb("unexpected end of input"));
+        return Err(jerr(cur.text_at, copyb("unexpected end of input")));
     }
     c := text[cur.text_at];
     if c == '{' {
@@ -1595,28 +1595,28 @@ fn json_value(text: &[u8], cur: &mut JCursor) -> JsonErr!Json {
         while true {
             json_skip(text, &mut cur);
             if (cur.text_at >= cur.size) || (text[cur.text_at] != '"') {
-                return jerr(cur.text_at, copyb("expected a quoted key"));
+                return Err(jerr(cur.text_at, copyb("expected a quoted key")));
             }
             key := json_string(text, &mut cur)?;
             json_skip(text, &mut cur);
             if (cur.text_at >= cur.size) || (text[cur.text_at] != ':') {
-                return jerr(cur.text_at, copyb("expected ':' after a key"));
+                return Err(jerr(cur.text_at, copyb("expected ':' after a key")));
             }
             cur.text_at += 1;
             value := json_value(text, &mut cur)?;
             for i in members.len() {
                 m := &members[i];
                 if eqb(m.key, key) {
-                    return jerr(
+                    return Err(jerr(
                         cur.text_at,
                         catb("duplicate key <", catb(key, ">"))
-                    );
+                    ));
                 }
             }
             members.push(JsonMember { key: key, value: value });
             json_skip(text, &mut cur);
             if cur.text_at >= cur.size {
-                return jerr(cur.text_at, copyb("unterminated object"));
+                return Err(jerr(cur.text_at, copyb("unterminated object")));
             }
             if text[cur.text_at] == ',' {
                 cur.text_at += 1;
@@ -1625,7 +1625,7 @@ fn json_value(text: &[u8], cur: &mut JCursor) -> JsonErr!Json {
                     cur.text_at += 1;
                     return Json::JObj(members);
                 }
-                return jerr(cur.text_at, copyb("expected ',' or '}' in an object"));
+                return Err(jerr(cur.text_at, copyb("expected ',' or '}' in an object")));
             }
         }
     }
@@ -1642,7 +1642,7 @@ fn json_value(text: &[u8], cur: &mut JCursor) -> JsonErr!Json {
             items.push(value);
             json_skip(text, &mut cur);
             if cur.text_at >= cur.size {
-                return jerr(cur.text_at, copyb("unterminated array"));
+                return Err(jerr(cur.text_at, copyb("unterminated array")));
             }
             if text[cur.text_at] == ',' {
                 cur.text_at += 1;
@@ -1651,7 +1651,7 @@ fn json_value(text: &[u8], cur: &mut JCursor) -> JsonErr!Json {
                     cur.text_at += 1;
                     return Json::JArr(items);
                 }
-                return jerr(cur.text_at, copyb("expected ',' or ']' in an array"));
+                return Err(jerr(cur.text_at, copyb("expected ',' or ']' in an array")));
             }
         }
     }
@@ -1675,14 +1675,14 @@ fn json_value(text: &[u8], cur: &mut JCursor) -> JsonErr!Json {
         n := json_number(text, &mut cur)?;
         return Json::JInt(n);
     }
-    return jerr(cur.text_at, copyb("unexpected byte"));
+    return Err(jerr(cur.text_at, copyb("unexpected byte")));
 }
 pub fn json_parse(text: &[u8]) -> JsonErr!Json {
     mut cur := JCursor { text_at: 0, size: text.len() };
     value := json_value(text, &mut cur)?;
     json_skip(text, &mut cur);
     if cur.text_at < cur.size {
-        return jerr(cur.text_at, copyb("trailing bytes after the value"));
+        return Err(jerr(cur.text_at, copyb("trailing bytes after the value")));
     }
     return value;
 }
@@ -2028,7 +2028,7 @@ fn manifest_allows(m: &Manifest, pkg: &[u8], cls: &[u8]) -> bool {
     }
     return false;
 }
-fn parse_allow_table(doc: &TomlDoc) -> Err![]AllowEntry {
+fn parse_allow_table(doc: &TomlDoc) -> PkgError![]AllowEntry {
     mut out := []AllowEntry();
     ai := toml_table_index(doc, "allow");
     if ai == NO_INDEX {
@@ -2038,7 +2038,7 @@ fn parse_allow_table(doc: &TomlDoc) -> Err![]AllowEntry {
     for i in t.entries.len() {
         e := &t.entries[i];
         if !name_ok(e.key) {
-            return err(e.line, catb("[allow] invalid package name <", catb(e.key, ">")));
+            return Err(err(e.line, catb("[allow] invalid package name <", catb(e.key, ">"))));
         }
         mut classes := [][]u8();
         ev := &e.value;
@@ -2049,18 +2049,18 @@ fn parse_allow_table(doc: &TomlDoc) -> Err![]AllowEntry {
                     match iv {
                         .TStr(s) => {
                             if !valid_host_class(s) {
-                                return err(
+                                return Err(err(
                                     e.line,
                                     catb("[allow] unknown capability class <", catb(s, "> (expected fs, net, process, env, clock_random, or c_unsafe)"))
-                                );
+                                ));
                             }
                             push_unique_sorted(&mut classes, s);
                         },
-                        _ => { return err(e.line, copyb("[allow] capability classes must be strings")); }
+                        _ => { return Err(err(e.line, copyb("[allow] capability classes must be strings"))); }
                     }
                 }
             },
-            _ => { return err(e.line, copyb("[allow] entries must be arrays of capability class strings")); }
+            _ => { return Err(err(e.line, copyb("[allow] entries must be arrays of capability class strings"))); }
         }
         out.push(AllowEntry { pkg: copyb(e.key), classes: classes });
     }
@@ -2150,7 +2150,7 @@ fn package_key_ok(key: &[u8]) -> bool {
     return false;
 }
 // A dependency written as an inline table: exactly one source, at most one pin (section 2.1).
-fn dep_from_inline(name: &[u8], entries: &[TomlEntry], line: u64, dev: u64) -> Err!Dep {
+fn dep_from_inline(name: &[u8], entries: &[TomlEntry], line: u64, dev: u64) -> PkgError!Dep {
     mut kind: u64 = 99;
     mut req := []u8();
     mut path := []u8();
@@ -2161,10 +2161,10 @@ fn dep_from_inline(name: &[u8], entries: &[TomlEntry], line: u64, dev: u64) -> E
         e := &entries[i];
         if eqb(e.key, "path") {
             if kind != 99 {
-                return err(
+                return Err(err(
                     e.line,
                     copyb("a dependency has exactly one source (path, git or version)")
-                );
+                ));
             }
             ev := &e.value;
             match ev {
@@ -2173,16 +2173,16 @@ fn dep_from_inline(name: &[u8], entries: &[TomlEntry], line: u64, dev: u64) -> E
                     path = copyb(s);
                 },
                 _ => {
-                    return err(e.line, copyb("path must be a string"));
+                    return Err(err(e.line, copyb("path must be a string")));
                 }
             }
         } else {
             if eqb(e.key, "git") {
                 if kind != 99 {
-                    return err(
+                    return Err(err(
                         e.line,
                         copyb("a dependency has exactly one source (path, git or version)")
-                    );
+                    ));
                 }
                 ev := &e.value;
                 match ev {
@@ -2191,7 +2191,7 @@ fn dep_from_inline(name: &[u8], entries: &[TomlEntry], line: u64, dev: u64) -> E
                         url = copyb(s);
                     },
                     _ => {
-                        return err(e.line, copyb("git must be a string"));
+                        return Err(err(e.line, copyb("git must be a string")));
                     }
                 }
             } else {
@@ -2202,7 +2202,7 @@ fn dep_from_inline(name: &[u8], entries: &[TomlEntry], line: u64, dev: u64) -> E
                             req = copyb(s);
                         },
                         _ => {
-                            return err(e.line, copyb("version must be a string"));
+                            return Err(err(e.line, copyb("version must be a string")));
                         }
                     }
                 } else {
@@ -2210,12 +2210,12 @@ fn dep_from_inline(name: &[u8], entries: &[TomlEntry], line: u64, dev: u64) -> E
                         || eqb(e.key, "tag")
                         || eqb(e.key, "branch") {
                         if pin_kind != PIN_NONE {
-                            return err(
+                            return Err(err(
                                 e.line,
                                 copyb(
                                     "a git dependency pins at most one of rev, tag and branch"
                                 )
-                            );
+                            ));
                         }
                         if eqb(e.key, "rev") {
                             pin_kind = PIN_REV;
@@ -2232,14 +2232,14 @@ fn dep_from_inline(name: &[u8], entries: &[TomlEntry], line: u64, dev: u64) -> E
                                 pin = copyb(s);
                             },
                             _ => {
-                                return err(
+                                return Err(err(
                                     e.line,
                                     copyb("rev, tag and branch must be strings")
-                                );
+                                ));
                             }
                         }
                     } else {
-                        return err(
+                        return Err(err(
                             e.line,
                             catb(
                                 "unknown dependency key <",
@@ -2248,7 +2248,7 @@ fn dep_from_inline(name: &[u8], entries: &[TomlEntry], line: u64, dev: u64) -> E
                                         "> (path, git, version, rev, tag, branch)"
                                     )
                             )
-                        );
+                        ));
                     }
                 }
             }
@@ -2258,36 +2258,36 @@ fn dep_from_inline(name: &[u8], entries: &[TomlEntry], line: u64, dev: u64) -> E
         if req.len() != 0 {
             kind = KIND_REGISTRY;
         } else {
-            return err(
+            return Err(err(
                 line,
                 catb("dependency <", catb(name, "> names no source"))
-            );
+            ));
         }
     }
     if (kind != KIND_GIT) && (pin_kind != PIN_NONE) {
-        return err(line, copyb("rev, tag and branch only apply to a git dependency"));
+        return Err(err(line, copyb("rev, tag and branch only apply to a git dependency")));
     }
     if (kind == KIND_REGISTRY) && (req.len() == 0) {
-        return err(line, copyb("a registry dependency needs a version requirement"));
+        return Err(err(line, copyb("a registry dependency needs a version requirement")));
     }
     if (kind == KIND_PATH) && (path.len() == 0) {
-        return err(line, copyb("a path dependency needs a directory"));
+        return Err(err(line, copyb("a path dependency needs a directory")));
     }
     if (kind == KIND_GIT) && (url.len() == 0) {
-        return err(line, copyb("a git dependency needs a URL"));
+        return Err(err(line, copyb("a git dependency needs a URL")));
     }
     return dep_new(copyb(name), kind, req, path, url, pin_kind, pin, dev, line);
 }
-fn dep_from_entry(e: &TomlEntry, dev: u64) -> Err!Dep {
+fn dep_from_entry(e: &TomlEntry, dev: u64) -> PkgError!Dep {
     name := copyb(e.key);
     v := &e.value;
     match v {
         .TStr(s) => {
             if !name_ok(name) {
-                return err(
+                return Err(err(
                     e.line,
                     catb("invalid package name <", catb(name, ">"))
-                );
+                ));
             }
             return dep_new(
                 name,
@@ -2303,21 +2303,21 @@ fn dep_from_entry(e: &TomlEntry, dev: u64) -> Err!Dep {
         },
         .TTab(entries) => {
             if !name_ok(name) {
-                return err(
+                return Err(err(
                     e.line,
                     catb("invalid package name <", catb(name, ">"))
-                );
+                ));
             }
             return dep_from_inline(&name, &entries, e.line, dev)?;
         },
         _ => {
-            return err(
+            return Err(err(
                 e.line,
                 catb(
                     "dependency <",
                     catb(name, "> must be a version string or an inline table")
                 )
-            );
+            ));
         }
     }
 }
@@ -2326,7 +2326,7 @@ fn dependency_table(
     path: &[u8],
     dev: u64,
     out: &mut []Dep
-) -> Err!() {
+) -> PkgError!() {
     ti := toml_table_index(doc, path);
     if ti == NO_INDEX {
         return ();
@@ -2370,7 +2370,7 @@ fn export_mod_name(name: &[u8]) -> bool {
 }
 // A package explicitly lists which public items cross its boundary. Order is
 // immaterial and duplicate names are diagnosed instead of shadowing.
-fn package_exports(doc: &TomlDoc) -> Err![][]u8 {
+fn package_exports(doc: &TomlDoc) -> PkgError![][]u8 {
     mut paths := [][]u8();
     idx := toml_table_index(&doc, "exports");
     if idx == NO_INDEX {
@@ -2380,7 +2380,7 @@ fn package_exports(doc: &TomlDoc) -> Err![][]u8 {
     for i in t.entries.len() {
         entry := &t.entries[i];
         if !export_mod_name(entry.key) {
-            return err(entry.line, copyb("invalid module in [exports]"));
+            return Err(err(entry.line, copyb("invalid module in [exports]")));
         }
         ev := &entry.value;
         match ev {
@@ -2390,39 +2390,39 @@ fn package_exports(doc: &TomlDoc) -> Err![][]u8 {
                     match iv {
                         .TStr(name) => {
                             if !export_name(name) {
-                                return err(entry.line, copyb("invalid item in [exports]"));
+                                return Err(err(entry.line, copyb("invalid item in [exports]")));
                             }
                             path := cat3(entry.key, "::", name);
                             for k in paths.len() {
                                 if eqb(paths[k], path) {
-                                    return err(entry.line, catb("duplicate package export: ", path));
+                                    return Err(err(entry.line, catb("duplicate package export: ", path)));
                                 }
                             }
                             paths.push(path);
                         },
-                        _ => { return err(entry.line, copyb("expected an item name in [exports]")); }
+                        _ => { return Err(err(entry.line, copyb("expected an item name in [exports]"))); }
                     }
                 }
             },
-            _ => { return err(entry.line, copyb("[exports] lists public items by module")); }
+            _ => { return Err(err(entry.line, copyb("[exports] lists public items by module"))); }
         }
     }
     sort_paths(&mut paths);
     return paths;
 }
-pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
+pub fn manifest_parse(text: &[u8]) -> PkgError!Manifest {
     doc := toml_parse(text)?;
     // The root table holds no keys: a manifest is tables only.
     root := &doc.tables[0];
     if root.entries.len() != 0 {
         e := &root.entries[0];
-        return err(
+        return Err(err(
             e.line,
             catb(
                 "top-level key <",
                 catb(e.key, "> is not part of a manifest (did you mean [package]?)")
             )
-        );
+        ));
     }
     // Exactly the tables this understands, each at most once (toml_parse already refuses a repeat).
     for i in doc.tables.len() {
@@ -2439,7 +2439,7 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
             || eqb(t.path, "registry") {
             continue;
         }
-        return err(t.line, catb("unknown table [", catb(t.path, "]")));
+        return Err(err(t.line, catb("unknown table [", catb(t.path, "]"))));
     }
     mut is_workspace: u64 = 0;
     mut members := [][]u8();
@@ -2451,56 +2451,56 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
         for i in wt.entries.len() {
             e := &wt.entries[i];
             if !eqb(e.key, "members") {
-                return err(e.line, catb("unknown [workspace] key <", catb(e.key, "> (members)")));
+                return Err(err(e.line, catb("unknown [workspace] key <", catb(e.key, "> (members)"))));
             }
             has_members = true;
             ev := &e.value;
             match ev {
                 .TArr(items) => {
                     if items.len() == 0 {
-                        return err(e.line, copyb("[workspace] members must not be empty"));
+                        return Err(err(e.line, copyb("[workspace] members must not be empty")));
                     }
                     for j in items.len() {
                         iv := &items[j];
                         match iv {
                             .TStr(s) => {
                                 if s.len() == 0 {
-                                    return err(e.line, copyb("[workspace] member path must not be empty"));
+                                    return Err(err(e.line, copyb("[workspace] member path must not be empty")));
                                 }
                                 if is_abs_pkg(s) {
-                                    return err(e.line, catb("[workspace] member path must be relative: ", s));
+                                    return Err(err(e.line, catb("[workspace] member path must be relative: ", s)));
                                 }
                                 norm := norm_rel_path(s);
                                 if eqb(norm, "..") || startsb(norm, "../") {
-                                    return err(e.line, catb("[workspace] member path cannot escape workspace root: ", s));
+                                    return Err(err(e.line, catb("[workspace] member path cannot escape workspace root: ", s)));
                                 }
                                 for k in members.len() {
                                     if eqb(members[k], norm) {
-                                        return err(e.line, catb("duplicate [workspace] member: ", s));
+                                        return Err(err(e.line, catb("duplicate [workspace] member: ", s)));
                                     }
                                 }
                                 members.push(norm);
                             },
-                            _ => { return err(e.line, copyb("[workspace] members must be path strings")); }
+                            _ => { return Err(err(e.line, copyb("[workspace] members must be path strings"))); }
                         }
                     }
                 },
-                _ => { return err(e.line, copyb("[workspace] members must be an array of paths")); }
+                _ => { return Err(err(e.line, copyb("[workspace] members must be an array of paths"))); }
             }
         }
         if !has_members {
-            return err(wt.line, copyb("[workspace] requires a members list"));
+            return Err(err(wt.line, copyb("[workspace] requires a members list")));
         }
     }
     pi := toml_table_index(&doc, "package");
     if pi == NO_INDEX {
         if is_workspace == 0 {
-            return err(0, copyb("a manifest needs a [package] table"));
+            return Err(err(0, copyb("a manifest needs a [package] table")));
         }
         if (toml_table_index(&doc, "dependencies") != NO_INDEX)
             || (toml_table_index(&doc, "dev-dependencies") != NO_INDEX)
             || (toml_table_index(&doc, "exports") != NO_INDEX) {
-            return err(0, copyb("virtual [workspace] manifest cannot declare [dependencies], [dev-dependencies], or [exports] without [package]"));
+            return Err(err(0, copyb("virtual [workspace] manifest cannot declare [dependencies], [dev-dependencies], or [exports] without [package]")));
         }
         mut wregistry := []u8();
         wri := toml_table_index(&doc, "registry");
@@ -2509,12 +2509,12 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
             for i in wt2.entries.len() {
                 e := &wt2.entries[i];
                 if !eqb(e.key, "index") {
-                    return err(e.line, catb("unknown [registry] key <", catb(e.key, "> (index)")));
+                    return Err(err(e.line, catb("unknown [registry] key <", catb(e.key, "> (index)"))));
                 }
                 ev := &e.value;
                 match ev {
                     .TStr(s) => { wregistry = copyb(s); },
-                    _ => { return err(e.line, copyb("[registry] index must be a string")); }
+                    _ => { return Err(err(e.line, copyb("[registry] index must be a string"))); }
                 }
             }
         }
@@ -2549,10 +2549,10 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
     for i in pkg.entries.len() {
         e := &pkg.entries[i];
         if !package_key_ok(e.key) {
-            return err(
+            return Err(err(
                 e.line,
                 catb("unknown [package] key <", catb(e.key, ">"))
-            );
+            ));
         }
         if eqb(e.key, "unsafe") {
             ev := &e.value;
@@ -2561,11 +2561,11 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
                     if eqb(s, "forbid") {
                         unsafe_forbid = 1;
                     } else if !eqb(s, "allow") {
-                        return err(e.line, copyb("[package] unsafe must be \"forbid\" or \"allow\""));
+                        return Err(err(e.line, copyb("[package] unsafe must be \"forbid\" or \"allow\"")));
                     }
                 },
                 _ => {
-                    return err(e.line, copyb("[package] unsafe must be \"forbid\" or \"allow\""));
+                    return Err(err(e.line, copyb("[package] unsafe must be \"forbid\" or \"allow\"")));
                 }
             }
         }
@@ -2574,11 +2574,11 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
             match ev {
                 .TStr(s) => {
                     if !eqb(s, "checked") {
-                        return err(e.line, copyb("[package] overflow must be \"checked\""));
+                        return Err(err(e.line, copyb("[package] overflow must be \"checked\"")));
                     }
                 },
                 _ => {
-                    return err(e.line, copyb("[package] overflow must be \"checked\""));
+                    return Err(err(e.line, copyb("[package] overflow must be \"checked\"")));
                 }
             }
         }
@@ -2591,11 +2591,11 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
                     } else if eqb(s, "contain") {
                         trap_policy = 2;
                     } else {
-                        return err(e.line, copyb("[package] trap_policy must be \"contain\" or \"abort\""));
+                        return Err(err(e.line, copyb("[package] trap_policy must be \"contain\" or \"abort\"")));
                     }
                 },
                 _ => {
-                    return err(e.line, copyb("[package] trap_policy must be \"contain\" or \"abort\""));
+                    return Err(err(e.line, copyb("[package] trap_policy must be \"contain\" or \"abort\"")));
                 }
             }
         }
@@ -2606,11 +2606,11 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
                     if eqb(s, "forbid") {
                         ambient_host_forbid = 1;
                     } else if !eqb(s, "allow") {
-                        return err(e.line, copyb("[package] ambient_host must be \"allow\" or \"forbid\""));
+                        return Err(err(e.line, copyb("[package] ambient_host must be \"allow\" or \"forbid\"")));
                     }
                 },
                 _ => {
-                    return err(e.line, copyb("[package] ambient_host must be \"allow\" or \"forbid\""));
+                    return Err(err(e.line, copyb("[package] ambient_host must be \"allow\" or \"forbid\"")));
                 }
             }
         }
@@ -2621,7 +2621,7 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
                     inferred_public_effects = b.u64();
                 },
                 _ => {
-                    return err(e.line, copyb("[package] inferred_public_effects must be a boolean"));
+                    return Err(err(e.line, copyb("[package] inferred_public_effects must be a boolean")));
                 }
             }
         }
@@ -2647,19 +2647,19 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
                     }
                 },
                 _ => {
-                    return err(
+                    return Err(err(
                         e.line,
                         catb("[package] ", catb(e.key, " must be a string"))
-                    );
+                    ));
                 }
             }
         }
     }
     if name.len() == 0 {
-        return err(pkg.line, copyb("[package] needs a name"));
+        return Err(err(pkg.line, copyb("[package] needs a name")));
     }
     if !name_ok(name) {
-        return err(
+        return Err(err(
             pkg.line,
             catb(
                 "invalid package name <",
@@ -2668,27 +2668,27 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
                         "> (lowercase letters, digits, '_' and '-', starting with a letter)"
                     )
             )
-        );
+        ));
     }
     if version.len() == 0 {
-        return err(
+        return Err(err(
             pkg.line,
             catb("[package] ", catb(name, " needs a version"))
-        );
+        ));
     }
     match version_parse(version) {
         Ok(_) => {
             // The parsed form is what the resolver compares; nothing more to check here.
         },
         Err(e) => {
-            return err(pkg.line, catb("[package] version: ", e.message));
+            return Err(err(pkg.line, catb("[package] version: ", e.message)));
         }
     }
     if grl_version.len() != 0 {
         match requirement_parse(grl_version) {
             Ok(_) => {},
             Err(e) => {
-                return err(pkg.line, catb("[package] grl-version: ", e.message));
+                return Err(err(pkg.line, catb("[package] grl-version: ", e.message)));
             }
         }
     }
@@ -2702,13 +2702,13 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
         for i in t.entries.len() {
             e := &t.entries[i];
             if !eqb(e.key, "index") {
-                return err(
+                return Err(err(
                     e.line,
                     catb(
                         "unknown [registry] key <",
                         catb(e.key, "> (index)")
                     )
-                );
+                ));
             }
             ev := &e.value;
             match ev {
@@ -2716,7 +2716,7 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
                     registry = copyb(s);
                 },
                 _ => {
-                    return err(e.line, copyb("[registry] index must be a string"));
+                    return Err(err(e.line, copyb("[registry] index must be a string")));
                 }
             }
         }
@@ -2732,13 +2732,13 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
                 a := &deps[i];
                 b := &deps[j];
                 if eqb(a.name, b.name) {
-                    return err(
+                    return Err(err(
                         b.line,
                         catb(
                             "dependency <",
                             catb(b.name, "> is listed twice")
                         )
-                    );
+                    ));
                 }
             }
         }
@@ -4630,7 +4630,7 @@ fn lock_copy(n: &LNode) -> LNode {
     }
     return out;
 }
-pub fn lock_parse(text: &[u8]) -> Err!Lock {
+pub fn lock_parse(text: &[u8]) -> PkgError!Lock {
     mut out := lock_new([]u8());
     mut doc := Json::JNull;
     match json_parse(text) {
@@ -4638,18 +4638,18 @@ pub fn lock_parse(text: &[u8]) -> Err!Lock {
             doc = v;
         },
         Err(e) => {
-            return err(0, catb("grail.lock: ", json_err_text(&e)));
+            return Err(err(0, catb("grail.lock: ", json_err_text(&e))));
         }
     }
     if jint_of(&jfield(&doc, "lock")) != 2i64 {
-        return err(
+        return Err(err(
             0,
             copyb("grail.lock: unsupported lock format (this grail reads format 2; run grail update)")
-        );
+        ));
     }
     root_field := jfield(&doc, "root");
     if !jis_str(&root_field) {
-        return err(0, copyb("grail.lock: \"root\" must be a string"));
+        return Err(err(0, copyb("grail.lock: \"root\" must be a string")));
     }
     out.root = jstr_of(&root_field);
     packages := jfield(&doc, "packages");
@@ -4659,7 +4659,7 @@ pub fn lock_parse(text: &[u8]) -> Err!Lock {
         version := jstr_of(&jfield(&entry, "version"));
         source := jstr_of(&jfield(&entry, "source"));
         if name.len() == 0 || version.len() == 0 || source.len() == 0 {
-            return err(0, copyb("grail.lock: every package needs name, version and source"));
+            return Err(err(0, copyb("grail.lock: every package needs name, version and source")));
         }
         mut node := lnode_new(name, version, source);
         node.manifest = jstr_of(&jfield(&entry, "manifest"));
@@ -4679,10 +4679,10 @@ pub fn lock_parse(text: &[u8]) -> Err!Lock {
             dep_name := jstr_of(&jfield(&d, "name"));
             dep_version := jstr_of(&jfield(&d, "version"));
             if dep_name.len() == 0 || dep_version.len() == 0 {
-                return err(
+                return Err(err(
                     0,
                     copyb("grail.lock: every dependency edge needs name and version")
-                );
+                ));
             }
             lock_add_dep(&mut node, dep_name, dep_version);
         }

@@ -44,7 +44,7 @@ is checked to agree.
 | `S { x: 1, ..base }` / `..Default::default()` | `S { x: 1, ..base }` / `S { x: 1, .. }` | Copy remaining fields from `base`, or fill omitted fields from declared defaults. |
 | `x as u32`, `x.wrapping_add(y)` | `x.u32()`, `x.wrap_add(y)` | Casts are checked postfix methods; `x.wrap_u8()` truncates. |
 | `format!("id={id}")` | `f"id={id}"` | An owned `string`; `"text"` is a `&str` and `b"raw"` a `&[u8]`. |
-| `opt.unwrap_or(d)` | `opt ?? d` | The right side may diverge: `?? continue`, `?? return e`. |
+| `opt.unwrap_or(d)` | `opt ?? d` | The right side may diverge: `?? continue`, `?? return Err(e)`. |
 | `for (i, x) in v.iter().enumerate()` | `for i, x in &v` | The index is known to be in bounds. |
 | `std::mem::replace(&mut x, v)`, `std::mem::swap(&mut a, &mut b)`, `drop(x)` | `mem::replace(&mut x, v)`, `mem::swap(&mut a, &mut b)`, `x.drop()` | `mem::` functions need `use mem;` (they are free functions, not methods). |
 | `impl Add for V` | `impl ops::Add<V> for V` | `p += q` follows from `+`. |
