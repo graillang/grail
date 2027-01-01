@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Splitting compiler initialization out of `run_compiler` restores the compiler’s own validation headroom without changing the per-function limits.
+
 - LLVM `--range-facts` now counts slice-index validation against the same per-function work budget as other checks. When the budget runs out, the runtime check stays. This bounds repeated validation in very large functions such as Abundance’s main loop.
 
 - `migrate-err` uses a temporary build cache, including on `--dry-run`. A subsequent ordinary build still checks the original file and refuses bare failures.
