@@ -1,5 +1,7 @@
 ## Unreleased
 
+- LLVM `--range-facts` now counts slice-index validation against the same per-function work budget as other checks. When the budget runs out, the runtime check stays. This bounds repeated validation in very large functions such as Abundance’s main loop.
+
 - `migrate-err` uses a temporary build cache, including on `--dry-run`. A subsequent ordinary build still checks the original file and refuses bare failures.
 
 - **Borrows and `continue`:** a borrow created inside a loop no longer conflicts with a mutation on a branch that ends in `continue` just because the next iteration uses a fresh borrow. The loop check now charges for the borrow links it actually scans, instead of refusing large functions such as Borg’s event loop with E6210 before doing the work. The per-function limit is unchanged.

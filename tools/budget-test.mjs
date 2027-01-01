@@ -132,6 +132,22 @@ for (const c of cases) {
   console.log(`ok   ${c.name} (${((Date.now() - began) / 1000).toFixed(1)} s): ${cold.line}`);
 }
 
+// An arbitrary slice index has no front-end proof. The LLVM range-fact request alone must
+// spend validation work, even though the validator refuses to remove this check.
+if (!filter || filter.test('range_facts')) {
+  const steps = join(work, 'range-steps');
+  mkdirSync(steps);
+  const file = join(work, 'lookup.grl');
+  writeFileSync(file, `fn lookup(s: &[u64], k: u64) -> u64 { s[k] }
+fn main() { s := []u64[5]; println(f"{lookup(&s, 0)}"); }
+`);
+  const r = spawnSync(grail, ['--backend=llvm', '--range-facts', join(work, 'lookup.s'), file],
+    { encoding: 'utf8', env: { ...baseEnv(), GRAIL_ANALYSIS_STEPS: steps } });
+  checks += 1;
+  const charged = readdirSync(steps).some(f => /^check-removal validation\t[1-9]\d*\t\d+\tlookup$/m.test(readFileSync(join(steps, f), 'utf8')));
+  if (r.status !== 0 || !charged) fail('range_facts', `expected validation work in lookup\n${r.stdout}${r.stderr}`);
+}
+
 // Headroom: the compiler is the largest code there is; each of its bodies must stay within an
 // eighth of every budget.
 if (!filter || filter.test('headroom')) {
