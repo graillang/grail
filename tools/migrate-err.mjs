@@ -36,6 +36,7 @@ export function collectFixes(command, cwd, env = process.env) {
     if (result.error) throw result.error;
     const files = new Map();
     for (const name of readdirSync(dir)) {
+      if (name === 'cache') continue; // private build store; removed along with the records
       const [path, start, end] = readFileSync(join(dir, name), 'utf8').trimEnd().split('\t');
       const file = resolve(cwd, path);
       files.set(file, [...(files.get(file) ?? []), [Number(start), Number(end)]]);

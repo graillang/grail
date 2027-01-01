@@ -33,6 +33,33 @@ const run = (args, cwd = work, ok = true, env = process.env) => {
 };
 let checks = 0;
 
+// A migration sees every bare failure, even on repeated dry runs. A cached build performed by
+// the migration must not make a subsequent ordinary build accept the unmigrated program.
+{
+  const dir = join(work, 'err-migration');
+  mkdirSync(dir);
+  const file = join(dir, 'example.grl');
+  const source = '// π\nenum Fault { Oops }\nfn f() -> Fault!u64 { return Fault::Oops; }\nfn main() { f().ignore(); }\n';
+  writeFileSync(file, source);
+  const env = { ...process.env, GRAIL_CACHE_DIR: join(dir, 'cache') };
+  const args = ['build', ...(hostTarget === 'x86_64' ? ['--cache'] : []), 'example.grl'];
+  const migrate = (...flags) => {
+    const r = spawnSync('bun', [join(root, 'tools/migrate-err.mjs'), dir, ...flags, '--', grail, ...args], { cwd: dir, env, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+  assert.match(migrate('--dry-run'), /would fix 1 in example\.grl/);
+  assert.equal(readFileSync(file, 'utf8'), source);
+  const bad = run(args, dir, false, env);
+  assert.equal(bad.status, 1, 'a migration must not prime the normal cache');
+  assert.match(bad.stderr + bad.stdout, /write `Err/);
+  assert.match(migrate(), /fixed 1 in example\.grl/);
+  assert.equal(readFileSync(file, 'utf8'), source.replace('return Fault::Oops;', 'return Err(Fault::Oops);'));
+  run(args, dir, true, env);
+  assert.match(migrate(), /0 bare failures/);
+  checks++;
+}
+
 // 1. Golden layout.
 const messy = join(work, 'messy.grl');
 copyFileSync(join(root, 'tests/fmt/messy.grl'), messy);

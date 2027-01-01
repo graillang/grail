@@ -1,5 +1,7 @@
 ## Unreleased
 
+- `migrate-err` uses a temporary build cache, including on `--dry-run`. A subsequent ordinary build still checks the original file and refuses bare failures.
+
 - **Borrows and `continue`:** a borrow created inside a loop no longer conflicts with a mutation on a branch that ends in `continue` just because the next iteration uses a fresh borrow. The loop check now charges for the borrow links it actually scans, instead of refusing large functions such as Borg’s event loop with E6210 before doing the work. The per-function limit is unchanged.
 
 - **Record constants of an imported type:** `pub const X: other::Color = other::Color { .. }` was refused ("unknown field") when its module happened to load before `other`. Modules now fold record constants after the modules they use.
