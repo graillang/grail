@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Memory-safety fix, lifetimes of a call's result:** after `p := mk(t, s)`, a field of `p` kept only the borrows whose lifetime number matched the field's type, but that type names `mk`'s lifetimes, not the caller's. Safe code could return a borrow under the wrong lifetime and read freed memory, and ordinary code such as `parts := text.split_byte(44); parts[1].trim()` in a `&self` method was refused ("view has no lifetime source"). Every field now keeps all the value's borrows unless it belongs to an immutable parameter. Introduced on 2026-12-30 and never released.
+
 - **Breaking: a failure is always written `Err(value)`:**
   - `return ParseError::Empty;`, `return error("reason");` and a bare error as a tail or element are refused in every `E!T` and `!T`, naming the fix. Before, only strings, integers, tuples and other unnamed error types needed `Err(...)`. Successes stay bare (`return n;`), as do `Some` values.
   - `bun tools/migrate-err.mjs ROOT -- grail check --no-cache FILE` rewrites a program. The compiler reports every place (`GRAIL_ERR_FIXES=DIR`), so nothing is guessed. The compiler, library, tests, book and examples are migrated.

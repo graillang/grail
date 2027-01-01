@@ -562,6 +562,9 @@ $copy struct Origin {
     place: u64,
     region: u64,
     outer_region: u64,
+    // The immutable parameter whose own type declares this region, for a capture it holds: only
+    // then do the region numbers in the holder's field types mean this body's regions (loan_fits_field_caps).
+    owner: u64,
     param_cb: bool
 }
 // A loan held by a C pointer made from Grail storage (`cptr`/`cptr_mut`): `at` is the token of the
@@ -12014,7 +12017,7 @@ fn external_place(c: &mut C, region: u64, copy: u64) -> u64 {
     } else {
         ownership::external_root(&mut c.check, copy)
     };
-    c.origins.push(Origin { place: p, region: region, outer_region: 0, param_cb: false });
+    c.origins.push(Origin { place: p, region: region, outer_region: 0, owner: 0, param_cb: false });
     return p;
 }
 fn add_external_capture(c: &mut C, holder: u64, region: u64, mode: u64) -> u64 {
@@ -12067,9 +12070,18 @@ fn init_parameter(c: &mut C, slot: u64, ty: u64) {
     bk := ty_kind(&mut c, bt);
     brs := type_regions(&mut c, bt);
     captures := type_caps(&mut c, ty, 0);
+    // A `mut` parameter can be assigned a value that holds its own captures in other fields.
+    mut owner := 0;
+    for i in c.locals.len() {
+        if (c.locals[i].id == slot) && (c.locals[i].mutable == 0) {
+            owner = holder;
+        }
+    }
     for i in captures.len() {
         r := captures[i];
         target := external_place(&mut c, r, 0);
+        owned_at := c.origins.len() - 1;
+        c.origins[owned_at].owner = owner;
         if bk == 20 {
             mut explicit := false;
             if r != 0 {
@@ -12166,7 +12178,7 @@ fn stored_source(c: &mut C, slot: u64, ty: u64) {
         if guard != 0 {
             if loan_live(&mut c, loan) != 0 {
                 if ownership::ancestor(&c.check, holder, place) {
-                    if !(is_field_place && (holder != place)) || loan_fits_field_caps(&mut c, loan, &field_caps) {
+                    if !(is_field_place && (holder != place)) || loan_fits_field_caps(&mut c, holder, loan, &field_caps) {
                         bond_kind(&mut c, place, loan, guard);
                         guarded = 1;
                     }
@@ -13175,7 +13187,7 @@ fn view_bonds(c: &mut C, slot: u64, source: u64, mode: u64, copied_ref: bool) {
             if loan_live(&mut c, parent) != 0 {
                 if ownership::ancestor(&c.check, h, root) {
                     if guard != 0 {
-                        if !(vb_is_field && (h != root)) || loan_fits_field_caps(&mut c, parent, &vb_caps) {
+                        if !(vb_is_field && (h != root)) || loan_fits_field_caps(&mut c, h, parent, &vb_caps) {
                             role := if guard == 3 { 3 } else { 1 };
                             bond_kind(&mut c, holder, parent, role);
                         }
@@ -14243,11 +14255,25 @@ fn observe(c: &mut C, slot: u64) {
     }
     return;
 }
-fn loan_fits_field_caps(c: &mut C, loan: u64, caps: &[u64]) -> bool {
+fn loan_fits_field_caps(c: &mut C, holder: u64, loan: u64, caps: &[u64]) -> bool {
     if caps.len() == 0 {
         return true;
     }
-    gr := region_of(&mut c, c.check.loans[loan - 1].source);
+    source := c.check.loans[loan - 1].source;
+    // A call's result type names the callee's regions, and a local may hold one: its loans say nothing
+    // about which field they belong to, so every field keeps them all. Only a parameter's own captures
+    // can be told apart by region.
+    mut owner := 0;
+    for i in c.origins.len() {
+        if ownership::ancestor(&c.check, c.origins[i].place, source) {
+            owner = c.origins[i].owner;
+            break;
+        }
+    }
+    if (owner == 0) || (owner != holder) {
+        return true;
+    }
+    gr := region_of(&mut c, source);
     if (gr == 0) || (gr == 18446744073709551615) || (gr == STATIC_REGION) || is_closure_elided_region(gr) {
         return true;
     }
@@ -14271,7 +14297,7 @@ fn inherit_guards(c: &mut C, place: u64, ty: u64) {
         if (holder != place) && (loan_live(&mut c, loan) != 0) {
             if ownership::ancestor(&c.check, holder, place)
                 && !ownership::ancestor(&c.check, place, c.check.loans[loan - 1].source)
-                && loan_fits_field_caps(&mut c, loan, &caps) {
+                && loan_fits_field_caps(&mut c, holder, loan, &caps) {
                 bond_kind(&mut c, place, loan, 1);
             }
         }
