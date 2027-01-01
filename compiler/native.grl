@@ -11447,6 +11447,9 @@ fn lv_walk(c: &mut C, name: &[u8], from: u64, scope_end: u64, lo: u64, kill_ok: 
     while Some(start) := work.pop() {
         if budget.* == 0 { return 2; }
         budget.* -= 1;
+        // A loop that opened before the holder was declared: a `continue` to it leaves the holder's
+        // scope, and the next pass declares a new one. Uses of that one do not keep this one alive.
+        if start < lo { continue; }
         if (c.lv_lo <= start) && (start < c.lv_hi) {
             if c.lv_seen[start - c.lv_lo] == gen { continue; }
             c.lv_seen[start - c.lv_lo] = gen;
@@ -12614,9 +12617,10 @@ fn lv_backedge_ok(c: &mut C, entry: &ownership::State) -> bool {
     before := lv_ids(&entry);
     now := lv_ids(&c.check);
     bonds_sync(&mut c);
-    // The comparisons below, bounded up front: loans against loans and bonds against bonds.
+    // Loans against loans, up front. Each scan of the bonds is charged where it runs: only a loan
+    // that ended or began in the loop needs one, so the worst case would refuse ordinary long bodies.
     nb := c.bonds.len();
-    ab_charge(&mut c, AB_LIVENESS, (before.len() + now.len()) * (before.len() + now.len() + nb * (nb + 1)));
+    ab_charge(&mut c, AB_LIVENESS, (before.len() + now.len()) * (before.len() + now.len() + 1));
     for b in before.len() {
         id := before[b];
         mut still := false;
@@ -12624,12 +12628,14 @@ fn lv_backedge_ok(c: &mut C, entry: &ownership::State) -> bool {
             if now[n] == id { still = true; }
         }
         if still { continue; }
+        ab_charge(&mut c, AB_LIVENESS, nb);
         for k in c.bonds.len() {
             if c.bonds[k].loan != id { continue; }
             holder := c.bonds[k].holder;
             l := lv_place_local(&mut c, holder);
             if l == 0 { continue; }
             if l == NO_TYPE { return false; }
+            ab_charge(&mut c, AB_LIVENESS, nb);
             mut holds := false;
             for q in c.bonds.len() {
                 // The holder, or the whole value it is part of (`cell` after `cell = Cell { .. }`
@@ -12770,6 +12776,7 @@ fn lv_backedge_ok(c: &mut C, entry: &ownership::State) -> bool {
         // Collect every currently live holder of `id` (skipping already-released temporary bonds).
         mut holders := []u64();
         mut holder_places := []u64();
+        ab_charge(&mut c, AB_LIVENESS, nb);
         for k in c.bonds.len() {
             if c.bonds[k].loan != id { continue; }
             hp := c.bonds[k].holder;
@@ -12820,9 +12827,11 @@ fn lv_backedge_ok(c: &mut C, entry: &ownership::State) -> bool {
             }
             mut has_covering_entry := false;
             mut entry_witness_ok := true;
+            ab_charge(&mut c, AB_LIVENESS, nb);
             for bk in c.bonds.len() {
                 bl := c.bonds[bk].loan;
                 if bl > entry_max { continue; }
+                ab_charge(&mut c, AB_LIVENESS, before.len() + now.len());
                 mut in_before := false;
                 for bi in before.len() {
                     if before[bi] == bl { in_before = true; break; }
@@ -12847,6 +12856,7 @@ fn lv_backedge_ok(c: &mut C, entry: &ownership::State) -> bool {
                     wi := c_writes[cwi];
                     w_at := c.loop_frames[frame_idx].writes[wi].at;
                     w_n := c.loop_frames[frame_idx].writes[wi].live_loan.len();
+                    ab_charge(&mut c, AB_LIVENESS, w_n + 1);
                     mut held_self := false;
                     for lj in w_n {
                         if c.loop_frames[frame_idx].writes[wi].live_loan[lj] != bl { continue; }
@@ -12873,6 +12883,7 @@ fn lv_backedge_ok(c: &mut C, entry: &ownership::State) -> bool {
                     ri := c_reads[cri];
                     r_at := c.loop_frames[frame_idx].reads[ri].at;
                     r_n := c.loop_frames[frame_idx].reads[ri].live_loan.len();
+                    ab_charge(&mut c, AB_LIVENESS, r_n + 1);
                     mut held_self := false;
                     for lj in r_n {
                         if c.loop_frames[frame_idx].reads[ri].live_loan[lj] != bl { continue; }
