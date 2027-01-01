@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Record constants of an imported type:** `pub const X: other::Color = other::Color { .. }` was refused ("unknown field") when its module happened to load before `other`. Modules now fold record constants after the modules they use.
+
 - **Memory-safety fix, lifetimes of a call's result:** after `p := mk(t, s)`, a field of `p` kept only the borrows whose lifetime number matched the field's type, but that type names `mk`'s lifetimes, not the caller's. Safe code could return a borrow under the wrong lifetime and read freed memory, and ordinary code such as `parts := text.split_byte(44); parts[1].trim()` in a `&self` method was refused ("view has no lifetime source"). Every field now keeps all the value's borrows unless it belongs to an immutable parameter. Introduced on 2026-12-30 and never released.
 
 - **Breaking: a failure is always written `Err(value)`:**
